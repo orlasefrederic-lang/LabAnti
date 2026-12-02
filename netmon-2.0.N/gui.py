@@ -14,7 +14,7 @@ import tkinter.font as tkfont
 import webbrowser
 from tkinter import filedialog, messagebox, ttk
 
-from firewall import is_kernel_process
+from firewall import firewall_program, normalize_path
 from fwgui import BlockDialog, FirewallTab
 from model import display_name, group_views
 from util import (CATEGORY_LABELS, RateTracker, fmt_bytes, fmt_datetime, fmt_rate, fmt_time,
@@ -106,7 +106,7 @@ class App:
         self.var_running = tk.BooleanVar(value=settings.get('running', False))
         self.var_group = tk.BooleanVar(value=settings.get('group', False))
         self.var_all = tk.BooleanVar(value=settings.get('all', False))
-        self.var_hide_lo = tk.BooleanVar(value=settings.get('hide_lo', True))
+        self.var_hide_lo = tk.BooleanVar(value=settings.get('hide_lo', False))
 
         root.title('%s %s — Сетевая активность программ%s'
                    % (APP_NAME, __version__, ' — ДЕМО' if demo else ''))
@@ -193,7 +193,7 @@ class App:
         self.paned.add(upper, weight=3)
 
         lower = ttk.Frame(self.paned)
-        self.details = tk.Text(lower, height=4, wrap='word', relief='flat', borderwidth=0,
+        self.details = tk.Text(lower, height=5, wrap='word', relief='flat', borderwidth=0,
                                background=root.cget('background'), padx=4, pady=4,
                                font=tkfont.nametofont('TkDefaultFont'))
         self.details.pack(side='top', fill='x')
@@ -328,10 +328,11 @@ class App:
         return hits
 
     @staticmethod
-    def _self_match(v, query):
+    def _self_match(v, query, listen_socks=()):
         return (query in v.name.lower() or query in (v.path or '').lower()
                 or query in (v.services or '').lower() or query in (v.cmdline or '').lower()
-                or query == str(v.pid))
+                or query == str(v.pid)
+                or any(query == str(port) or query in ip for ip, port in listen_socks))
 
     def _collect(self, now):
         hide_lo = self.var_hide_lo.get()
@@ -340,6 +341,7 @@ class App:
         threshold = self._threshold(now)
         query = self.var_search.get().strip().lower()
         hits = self._endpoint_hits(query, hide_lo, now) if query else set()
+        listen_map = self.model.listening_map(skip_loopback=hide_lo)
 
         rates = {}
         visible = []
@@ -348,35 +350,42 @@ class App:
             recv = v.recv - v.lo_recv if hide_lo else v.recv
             n_eps = v.n_eps - v.lo_eps if hide_lo else v.n_eps
             running = v.ended is None
+            l_socks = listen_map.get(v.pid, ()) if running else ()
             if running:
                 rates[v.uid] = self.rates.update(v.uid, now, sent, recv)
-            if not show_all and not (sent or recv or n_eps):
+            if not show_all and not (sent or recv or n_eps or l_socks):
                 continue
             if only_running and not running:
                 continue
-            if threshold and (v.last_seen or 0) < threshold and not (running and show_all):
+            if threshold and (v.last_seen or 0) < threshold and not (running and (show_all or l_socks)):
                 continue
-            self_match = bool(query) and self._self_match(v, query)
+            self_match = bool(query) and self._self_match(v, query, l_socks)
             if query and not self_match and v.uid not in hits:
                 continue
             visible.append((v._replace(sent=sent, recv=recv, n_eps=n_eps), self_match))
         self.rates.forget_except(rates)
-        return visible, rates, hide_lo, bool(query)
+        return visible, rates, hide_lo, bool(query), listen_map
 
     def _refresh_processes(self, now):
-        visible, rates, hide_lo, searching = self._collect(now)
+        visible, rates, hide_lo, searching, listen_map = self._collect(now)
         rows = []
         info = {}
         total_sent = total_recv = total_up = total_down = 0
         if self.var_group.get():
             match = {v.uid: m for v, m in visible}
+            running_pid_by_uid = {v.uid: v.pid for v, _m in visible if v.ended is None}
             for g in group_views([v for v, _m in visible]):
                 up = sum(rates.get(u, (0, 0))[0] for u in g.uids)
                 down = sum(rates.get(u, (0, 0))[1] for u in g.uids)
                 iid = self._group_ids.setdefault(g.key, 'g%d' % len(self._group_ids))
                 n_eps = self._group_endpoints(g, hide_lo)
+                running_pids = [running_pid_by_uid[u] for u in g.uids if u in running_pid_by_uid]
                 if g.running:
                     status = 'работает' if g.count == 1 else 'работает: %d из %d' % (g.running, g.count)
+                    l_ports = sorted({p for pid in running_pids for _ip, p in listen_map.get(pid, ())})
+                    if l_ports:
+                        status += (' · слушает: %s' % ', '.join(map(str, l_ports))
+                                   if len(l_ports) <= 2 else ' · слушает: %d' % len(l_ports))
                 else:
                     status = 'завершена' if g.count == 1 else 'завершена (%d запусков)' % g.count
                 pid_text = str(g.pids[0]) if len(g.pids) == 1 else '%d +%d' % (g.pids[0], len(g.pids) - 1)
@@ -384,7 +393,7 @@ class App:
                 rows.append(self._proc_row(iid, display_name(g.name, g.services), pid_text,
                                            g.pids[0], status, g.running > 0, g, up, down, n_eps,
                                            now, fw))
-                info[iid] = {'uids': g.uids, 'group': g,
+                info[iid] = {'uids': g.uids, 'group': g, 'running_pids': running_pids,
                              'self_match': any(match.get(u) for u in g.uids)}
                 total_sent += g.sent
                 total_recv += g.recv
@@ -395,7 +404,14 @@ class App:
                 up, down = rates.get(v.uid, (0.0, 0.0))
                 running = v.ended is None
                 if running:
-                    status = 'работает' + (' · TCP: %d' % v.conns if v.conns else '')
+                    parts = ['работает']
+                    if v.conns:
+                        parts.append('TCP: %d' % v.conns)
+                    l_ports = sorted({p for _ip, p in listen_map.get(v.pid, ())})
+                    if l_ports:
+                        parts.append('слушает: %s' % ', '.join(map(str, l_ports))
+                                     if len(l_ports) <= 2 else 'слушает: %d' % len(l_ports))
+                    status = ' · '.join(parts)
                 else:
                     status = 'завершена ' + fmt_time(v.ended, now)
                 iid = 'p%d' % v.uid
@@ -425,9 +441,12 @@ class App:
                '   ·   идёт поиск' if searching else '')))
 
     def _firewall_status(self, path, services, pid):
-        if self.firewall is None or is_kernel_process(path, pid):
+        if self.firewall is None:
             return '', ''
-        return self.firewall.status(path, services)
+        target = firewall_program(path, pid)
+        if not target:
+            return '', ''
+        return self.firewall.status(target, services)
 
     def _proc_row(self, iid, name, pid_text, pid, status, running, item, up, down, n_eps, now,
                   fw=('', '')):
@@ -553,6 +572,10 @@ class App:
             lines.append('Запусков в списке: %d, работает сейчас: %d. PID: %s. Первая активность: %s, последняя: %s.'
                          % (g.count, g.running, ', '.join(map(str, g.pids[:20])),
                             fmt_datetime(g.first_seen), fmt_datetime(g.last_seen)))
+            listen_socks = self.model.listening_sockets(item.get('running_pids', ()),
+                                                        skip_loopback=self.var_hide_lo.get())
+            if listen_socks:
+                lines.append('Слушает TCP: %s' % ', '.join(_fmt_listen(ip, p) for ip, p in listen_socks))
         else:
             v = item['view']
             lines.append('Путь: %s' % (v.path or '—'))
@@ -564,6 +587,11 @@ class App:
                          % (v.pid, fmt_datetime(v.started) or 'неизвестно',
                             'работает' if v.ended is None else 'завершена: ' + fmt_datetime(v.ended),
                             fmt_bytes(v.sent), fmt_bytes(v.recv)))
+            if v.ended is None:
+                listen_socks = self.model.listening_sockets([v.pid],
+                                                            skip_loopback=self.var_hide_lo.get())
+                if listen_socks:
+                    lines.append('Слушает TCP: %s' % ', '.join(_fmt_listen(ip, p) for ip, p in listen_socks))
         self._set_details('\n'.join(lines))
 
     def _set_details(self, text):
@@ -655,11 +683,12 @@ class App:
                          state='normal' if item.path else 'disabled')
         if self.firewall is not None:
             pid = item.pid if info.get('view') is not None else item.pids[0]
-            can_block = bool(item.path) and not is_kernel_process(item.path, pid)
-            entries = self.firewall.entries_for(item.path, item.services) if can_block else []
+            fw_path = firewall_program(item.path, pid)
+            can_block = bool(fw_path)
+            entries = self.firewall.entries_for(fw_path, item.services) if can_block else []
             menu.add_separator()
             menu.add_command(label='Изменить запрет…' if entries else 'Запретить доступ в сеть…',
-                             command=lambda: self.block_dialog(item.path, item.services),
+                             command=lambda: self.block_dialog(fw_path, item.services),
                              state='normal' if can_block else 'disabled')
             if entries:
                 if any(e.enabled is not False for e in entries):
@@ -677,15 +706,20 @@ class App:
     def block_candidates(self):
         """Программы для списка в окне «Запретить»: [(подпись, путь, службы, pid)]."""
         seen = {}
+        listen_pids = set(self.model.listening_map())
         for v in self.model.view():
-            if not v.path or is_kernel_process(v.path, v.pid) or not (v.sent or v.recv or v.n_eps):
+            fw_path = firewall_program(v.path, v.pid)
+            if not fw_path:
                 continue
-            key = (v.path.lower(), v.services)
-            if key not in seen or v.sent + v.recv > seen[key][0]:
-                seen[key] = (v.sent + v.recv, v)
-        items = sorted(seen.values(), key=lambda t: (t[1].name.lower(), t[1].services))
-        return [('%s  —  %s' % (display_name(v.name, v.services), v.path), v.path, v.services, v.pid)
-                for _total, v in items]
+            has_net = bool(v.sent or v.recv or v.n_eps or (v.ended is None and v.pid in listen_pids))
+            key = (normalize_path(fw_path), v.services)
+            score = (1 if has_net else 0, v.sent + v.recv, 1 if v.pid == 4 else 0)
+            if key not in seen or score > seen[key][0]:
+                seen[key] = (score, v, fw_path)
+        items = sorted(seen.values(), key=lambda t: (-t[0][0], t[1].name.lower(), t[1].services))
+        return [('%s  —  %s' % (display_name(v.name, v.services), v.path or fw_path),
+                 fw_path, v.services, v.pid)
+                for _score, v, fw_path in items]
 
     def block_dialog(self, path, services):
         BlockDialog(self.root, self.firewall, self.block_candidates(), (path, services),
@@ -696,7 +730,7 @@ class App:
         self.watch_firewall()
 
     def _unblock(self, entries):
-        names = ', '.join(e.service or ntpath.basename(e.program) for e in entries)
+        names = ', '.join(e.service or ntpath.basename(e.program) or e.program for e in entries)
         if messagebox.askyesno('Разрешить доступ в сеть',
                                'Убрать запрет и снова разрешить доступ в сеть: %s?' % names,
                                parent=self.root):
@@ -839,6 +873,11 @@ class App:
 
 def _thousands(n):
     return '{:,}'.format(int(n or 0)).replace(',', ' ')
+
+
+def _fmt_listen(ip, port):
+    label = port_label(port)
+    return '[%s]:%s' % (ip, label) if ':' in ip else '%s:%s' % (ip, label)
 
 
 def _reveal(path):

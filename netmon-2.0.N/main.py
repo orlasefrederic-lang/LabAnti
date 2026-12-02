@@ -59,14 +59,16 @@ def parse_args(argv=None):
     fw = p.add_argument_group('брандмауэр (из консоли администратора)')
     fw.add_argument('--blocked', action='store_true',
                     help='показать программы, которым запрещён доступ в сеть')
-    fw.add_argument('--block', metavar='ПУТЬ_К_EXE', help='запретить программе доступ в сеть')
-    fw.add_argument('--unblock', metavar='ПУТЬ_К_EXE', help='убрать запрет (разрешить сеть)')
-    fw.add_argument('--pause', metavar='ПУТЬ_К_EXE',
+    fw.add_argument('--block', metavar='ПУТЬ_ИЛИ_System',
+                    help='запретить программе (или System — ядру Windows) доступ в сеть')
+    fw.add_argument('--unblock', metavar='ПУТЬ_ИЛИ_System',
+                    help='убрать запрет (разрешить сеть)')
+    fw.add_argument('--pause', metavar='ПУТЬ_ИЛИ_System',
                     help='временно разрешить сеть (выключить правила без удаления)')
-    fw.add_argument('--resume', metavar='ПУТЬ_К_EXE',
+    fw.add_argument('--resume', metavar='ПУТЬ_ИЛИ_System',
                     help='снова запретить сеть (включить и восстановить правила)')
     fw.add_argument('--service', action='append', default=[], metavar='СЛУЖБА',
-                    help='для svchost.exe: служба Windows (можно указать несколько раз)')
+                    help='для svchost.exe: служба Windows (можно указать несколько раз; без параметра — весь svchost.exe)')
     fw.add_argument('--outbound-only', action='store_true',
                     help='для --block: запретить только исходящие соединения')
     p.add_argument('--include-localhost', action='store_true',

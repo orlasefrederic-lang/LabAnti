@@ -102,6 +102,23 @@ class TrafficTest(unittest.TestCase):
         self.assertIn(('TCP', '140.82.121.4', 443, False), eps)
         self.assertIn(('TCP', '10.0.0.8', 9000, True), proc_by_pid(self.m, 201).endpoints)
 
+    def test_listening_sockets_and_ports(self):
+        self.m.sync_tcp([
+            (4, 2, '0.0.0.0', 445, '0.0.0.0', 0),
+            (4, 2, '::', 445, '::', 0),
+            (200, 2, '127.0.0.1', 9150, '0.0.0.0', 0),
+            (200, 2, '0.0.0.0', 8080, '0.0.0.0', 0),
+            (200, 5, LOCAL, 50100, '1.1.1.1', 443),
+        ], 1.0)
+        self.assertEqual(self.m.listening_ports([4]), [445])
+        self.assertEqual(self.m.listening_ports([200]), [8080, 9150])
+        self.assertEqual(self.m.listening_ports([200], skip_loopback=True), [8080])
+        self.assertEqual(self.m.listening_sockets([4, 200]),
+                         [('0.0.0.0', 445), ('::', 445), ('0.0.0.0', 8080), ('127.0.0.1', 9150)])
+        self.assertEqual(self.m.listening_sockets([200], skip_loopback=True), [('0.0.0.0', 8080)])
+        self.assertEqual(self.m.listening_map(skip_loopback=True),
+                         {4: [('0.0.0.0', 445), ('::', 445)], 200: [('0.0.0.0', 8080)]})
+
     def test_udp_direction_heuristic(self):
         traffic(self.m, 300, '192.168.1.40', 55000, 53, recv=60, proto='UDP')
         traffic(self.m, 300, '192.168.1.1', 53, 55001, sent=60, proto='UDP')

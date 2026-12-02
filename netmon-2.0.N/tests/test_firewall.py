@@ -25,11 +25,13 @@ import firewall  # noqa: E402
 from console import run_firewall_cli  # noqa: E402
 from firewall import (DemoFirewall, FirewallError, FirewallManager, Rule,  # noqa: E402
                       WindowsFirewall, apply_block, block_plan, check_blockable, check_services,
-                      clean_path, group_rules, is_kernel_process, normalize_path, parse_output,
-                      parse_state, rule_id, verify_block, warnings_for)
+                      clean_path, firewall_program, group_rules, has_critical_warning,
+                      is_kernel_process, normalize_path, parse_output, parse_state, rule_id,
+                      verify_block, warnings_for)
 
 EXPLORER = r'C:\Windows\explorer.exe'
 SVCHOST = r'C:\Windows\System32\svchost.exe'
+NTOSKRNL = r'C:\Windows\System32\ntoskrnl.exe'
 
 MANY = [(r'C:\Program Files (x86)\Intel\Driver and Support Assistant\x86\DSAService.exe', ''),
         (r'C:\Program Files (x86)\Intel\Driver and Support Assistant\x86\DSAUpdateService.exe', ''),
@@ -60,12 +62,21 @@ class PlanTest(unittest.TestCase):
         self.assertNotEqual(rule_id(EXPLORER, '', 'out'), rule_id(EXPLORER, '', 'in'))
         self.assertNotEqual(rule_id(SVCHOST, 'BITS', 'out'), rule_id(SVCHOST, 'wuauserv', 'out'))
         self.assertTrue(rule_id(EXPLORER, '', 'out').startswith('NetMon-'))
+        # System и ntoskrnl.exe дают один и тот же rule_id
+        self.assertEqual(rule_id('System', '', 'out'), rule_id(NTOSKRNL, '', 'out'))
+        self.assertEqual(rule_id('system', '', 'in'), rule_id(NTOSKRNL.upper(), '', 'in'))
 
     def test_normalize_and_clean_path(self):
         with mock.patch.dict(os.environ, {'NETMON_TEST_ROOT': r'C:\Windows'}):
             self.assertEqual(normalize_path(r'%NETMON_TEST_ROOT%\Explorer.EXE'), r'c:\windows\explorer.exe')
             self.assertEqual(normalize_path(r'%netmon_test_root%\Explorer.EXE'), r'c:\windows\explorer.exe')
         self.assertEqual(normalize_path('"C:/X/y.exe"'), r'c:\x\y.exe')
+        self.assertEqual(normalize_path('System'), 'system')
+        self.assertEqual(normalize_path(NTOSKRNL), 'system')
+        self.assertEqual(firewall_program(NTOSKRNL), 'System')
+        self.assertEqual(firewall_program('', pid=4), 'System')
+        self.assertEqual(firewall_program('', pid=0), 'System')
+        self.assertEqual(firewall_program('', pid=1234), '')
         self.assertEqual(clean_path('  "C:/Windows/explorer.exe"  '), r'C:\Windows\explorer.exe')
 
     def test_block_plan(self):
@@ -79,15 +90,23 @@ class PlanTest(unittest.TestCase):
         # Кавычки и прямые слеши очищаются до передачи в PowerShell
         cleaned = block_plan('  "C:/Windows/explorer.exe"  ')
         self.assertEqual(cleaned[0]['program'], r'C:\Windows\explorer.exe')
+        # Ядро Windows маппится на официальное -Program System
+        kern_plan = block_plan(NTOSKRNL)
+        self.assertEqual({p['program'] for p in kern_plan}, {'System'})
+        self.assertIn('System', kern_plan[0]['name'])
 
     def test_check_blockable(self):
         self.assertIsNone(check_blockable(EXPLORER, []))
-        self.assertIn('ядро', check_blockable(r'C:\Windows\System32\ntoskrnl.exe', [], pid=4))
-        self.assertIn('ядро', check_blockable(r'C:\Windows\System32\ntoskrnl.exe', [], pid=None))
-        self.assertIn('ядро', check_blockable('System', []))
-        self.assertTrue(is_kernel_process(r'C:\Windows\System32\ntoskrnl.exe'))
-        self.assertIn('svchost', check_blockable(SVCHOST, []))
+        # Ядро Windows и весь svchost.exe целиком разрешены пользователю
+        self.assertIsNone(check_blockable(NTOSKRNL, [], pid=4))
+        self.assertIsNone(check_blockable(NTOSKRNL, [], pid=None))
+        self.assertIsNone(check_blockable('System', []))
+        self.assertIsNone(check_blockable('', [], pid=4))
+        self.assertIsNone(check_blockable('', [], pid=0))
+        self.assertTrue(is_kernel_process(NTOSKRNL))
+        self.assertIsNone(check_blockable(SVCHOST, []))
         self.assertIsNone(check_blockable(SVCHOST, ['BITS']))
+        # Некорректные пути всё равно отклоняются
         self.assertIsNotNone(check_blockable('', []))
         self.assertIsNotNone(check_blockable('explorer.exe', []))
         self.assertIsNotNone(check_blockable(r'\Windows\explorer.exe', []))
@@ -96,7 +115,7 @@ class PlanTest(unittest.TestCase):
         self.assertIsNone(check_blockable(r'\\server\share\tool.exe', []))
         with mock.patch.dict(os.environ, {'SystemRoot': r'C:\Windows'}):
             self.assertIsNone(check_blockable(r'%SystemRoot%\explorer.exe', []))
-            self.assertIn('svchost', check_blockable(r'%SystemRoot%\System32\svchost.exe', []))
+            self.assertIsNone(check_blockable(r'%SystemRoot%\System32\svchost.exe', []))
             self.assertIsNone(check_blockable(r'%SystemRoot%\System32\svchost.exe', ['BITS']))
 
     def test_reserved_and_invalid_service_names(self):
@@ -106,9 +125,18 @@ class PlanTest(unittest.TestCase):
         self.assertIsNone(check_services(['wuauserv', 'CDPUserSvc_4f2a1', 'BITS']))
 
     def test_warnings(self):
+        self.assertTrue(any('ядро' in w for w in warnings_for('System', [])))
+        self.assertTrue(any('ядро' in w for w in warnings_for(NTOSKRNL, [], pid=4)))
+        self.assertTrue(any('svchost' in w for w in warnings_for(SVCHOST, [])))
         self.assertTrue(any('Dnscache' in w for w in warnings_for(SVCHOST, ['Dnscache'])))
         self.assertTrue(warnings_for(EXPLORER, []))
         self.assertEqual(warnings_for(r'C:\Games\game.exe', []), [])
+        self.assertTrue(has_critical_warning('System'))
+        self.assertTrue(has_critical_warning(NTOSKRNL))
+        self.assertTrue(has_critical_warning(SVCHOST, []))
+        self.assertTrue(has_critical_warning(SVCHOST, ['Dnscache']))
+        self.assertFalse(has_critical_warning(SVCHOST, ['wuauserv']))
+        self.assertFalse(has_critical_warning(EXPLORER))
 
 
 class ParseTest(unittest.TestCase):
@@ -403,6 +431,33 @@ class ManagerTest(unittest.TestCase):
         self.assertIsNone(verify_block(rules, block_plan(EXPLORER, (), ('out',))))
         self.assertIsNotNone(verify_block(rules, block_plan(EXPLORER)))
 
+    def test_block_kernel_and_whole_svchost(self):
+        # Блокировка ядра через ntoskrnl.exe создаёт правило для System и видна под обоими именами
+        self.m.block(NTOSKRNL).result()
+        self.assertEqual(self.m.status('System'), ('blocked', 'запрещена'))
+        self.assertEqual(self.m.status(NTOSKRNL), ('blocked', 'запрещена'))
+        self.assertTrue(self.backend.blocks(NTOSKRNL, []))
+        self.assertTrue(self.backend.blocks('System', []))
+        self.assertEqual({r.program for r in self.backend.rules.values()}, {'System'})
+
+        self.m.set_enabled(self.m.entries_for(NTOSKRNL), False).result()
+        self.assertEqual(self.m.status('System')[0], 'allowed')
+        self.assertFalse(self.backend.blocks(NTOSKRNL, []))
+
+        self.m.set_enabled(self.m.entries_for('System'), True).result()
+        self.assertEqual(self.m.status(NTOSKRNL), ('blocked', 'запрещена'))
+
+        self.m.unblock(self.m.entries_for('System')).result()
+        self.assertEqual(self.m.status(NTOSKRNL), ('', ''))
+
+        # Блокировка всего svchost.exe целиком (без указания служб)
+        self.m.block(SVCHOST).result()
+        self.assertEqual(self.m.status(SVCHOST), ('blocked', 'запрещена'))
+        self.assertEqual(self.m.status(SVCHOST, 'BITS, wuauserv'), ('blocked', 'запрещена'))
+        self.assertTrue(self.backend.blocks(SVCHOST, ['Dnscache']))
+        self.m.unblock(self.m.entries_for(SVCHOST)).result()
+        self.assertEqual(self.m.entries, [])
+
 
 class CliTest(unittest.TestCase):
     def run_cli(self, backend, **kwargs):
@@ -470,6 +525,35 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('Снова запрещено', out)
         self.assertTrue(backend.rules[rule_id(SVCHOST, 'BITS', 'out')].enabled)
+
+    def test_block_kernel_and_whole_svchost_in_cli(self):
+        backend = ScriptedFirewall()
+        # Ядро через System и через ntoskrnl.exe
+        code, out = self.run_cli(backend, block='System')
+        self.assertEqual(code, 0)
+        self.assertIn('Внимание:', out)
+        self.assertEqual({r.program for r in backend.rules.values()}, {'System'})
+
+        code, _ = self.run_cli(backend, pause=NTOSKRNL)
+        self.assertEqual(code, 0)
+        self.assertEqual({r.enabled for r in backend.rules.values()}, {False})
+
+        code, _ = self.run_cli(backend, resume='System')
+        self.assertEqual(code, 0)
+        self.assertEqual({r.enabled for r in backend.rules.values()}, {True})
+
+        code, _ = self.run_cli(backend, unblock=NTOSKRNL)
+        self.assertEqual(code, 0)
+        self.assertEqual(backend.rules, {})
+
+        # Весь svchost.exe целиком без --service
+        code, out = self.run_cli(backend, block=SVCHOST)
+        self.assertEqual(code, 0)
+        self.assertIn('Внимание:', out)
+        self.assertEqual({r.service for r in backend.rules.values()}, {''})
+        code, _ = self.run_cli(backend, unblock=SVCHOST)
+        self.assertEqual(code, 0)
+        self.assertEqual(backend.rules, {})
 
 
 FAKE_CMDLETS = r"""

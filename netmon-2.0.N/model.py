@@ -209,6 +209,7 @@ class Model:
         self._rdns_asked = set()
         self._ep_index = {}          # ip -> [(Proc, Endpoint)] для обновления имён
         self.listen_table = set()    # (pid, порт) — слушающие TCP-сокеты
+        self.listen_sockets = {}     # pid -> [(local_ip, port), ...]
         self.listen_known = False
         self._instances = {}         # pid -> последние экземпляры с этим PID (новые в конце)
         self._early_stops = {}       # pid -> события о завершении, пришедшие раньше записи
@@ -842,12 +843,18 @@ class Model:
         """rows: [(pid, состояние, локальный IP, порт, удалённый IP, порт)]."""
         with self.lock:
             listen = set()
+            listen_by_pid = {}
             for pid, state, lip, lport, rip, rport in rows:
                 if state == TCP_LISTEN:
                     listen.add((pid, lport))
+                    listen_by_pid.setdefault(pid, set()).add((lip, lport))
                 elif lip not in ('0.0.0.0', '::'):
                     self.local_ips.add(lip)
             self.listen_table = listen
+            self.listen_sockets = {
+                pid: sorted(pairs, key=lambda x: (x[1], x[0]))
+                for pid, pairs in listen_by_pid.items()
+            }
             self.listen_known = True
             for uid in self._conn_uids:
                 proc = self.procs.get(uid)
@@ -1223,6 +1230,40 @@ class Model:
                     if not (skip_loopback and ip_category(key[1]) == 'loopback'):
                         keys.add(key)
         return len(keys)
+
+    def listening_sockets(self, pids, skip_loopback=False):
+        """Отсортированный список слушающих TCP-сокетов [(ip, port)] для указанных PID."""
+        found = set()
+        with self.lock:
+            for pid in pids:
+                for ip, port in self.listen_sockets.get(pid, ()):
+                    if not (skip_loopback and ip_category(ip) == 'loopback'):
+                        found.add((ip, port))
+        return sorted(found, key=lambda x: (x[1], x[0]))
+
+    def listening_ports(self, pids, skip_loopback=False):
+        """Отсортированный список открытых слушающих TCP-портов для указанных PID."""
+        if not skip_loopback:
+            pid_set = set(pids)
+            with self.lock:
+                ports = {port for pid, port in self.listen_table if pid in pid_set}
+                for pid in pid_set:
+                    for _ip, port in self.listen_sockets.get(pid, ()):
+                        ports.add(port)
+            return sorted(ports)
+        return sorted({port for _ip, port in self.listening_sockets(pids, skip_loopback=True)})
+
+    def listening_map(self, skip_loopback=False):
+        """Снимок {pid: [(ip, port), ...]} всех текущих слушающих TCP-сокетов."""
+        with self.lock:
+            if not skip_loopback:
+                return {pid: list(socks) for pid, socks in self.listen_sockets.items() if socks}
+            result = {}
+            for pid, socks in self.listen_sockets.items():
+                filtered = [(ip, port) for ip, port in socks if ip_category(ip) != 'loopback']
+                if filtered:
+                    result[pid] = filtered
+            return result
 
     def uids_matching_endpoints(self, text, skip_loopback=False):
         """uid процессов, у которых адрес или имя хоста содержит text."""

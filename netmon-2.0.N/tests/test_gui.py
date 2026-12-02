@@ -126,23 +126,98 @@ class GuiTest(unittest.TestCase):
         self.assertNotIn('disabled', self.app.fw_tab.btn_pause.state())
         self.assertNotIn('disabled', self.app.fw_tab.btn_resume.state())
 
-    def test_block_dialog_rejects_kernel_and_handles_env_vars(self):
+    def test_block_dialog_allows_kernel_and_whole_svchost_with_warnings(self):
         dlg = BlockDialog(self.root, self.fw, [], None)
         try:
             dlg.var_program.set(r'C:\Windows\System32\ntoskrnl.exe')
-            self.assertIn('disabled', dlg.ok.state())
+            self.assertNotIn('disabled', dlg.ok.state())
+            self.assertIn('ядро', dlg.warn.cget('text'))
+            self.assertIn('System', dlg.path_label.cget('text'))
+
+            dlg.var_program.set('System')
+            self.assertNotIn('disabled', dlg.ok.state())
             self.assertIn('ядро', dlg.warn.cget('text'))
 
             with mock.patch.dict(os.environ, {'SystemRoot': r'C:\Windows'}):
                 dlg.var_program.set(r'%SystemRoot%\System32\svchost.exe')
-                self.assertIn('disabled', dlg.ok.state())
+                self.assertNotIn('disabled', dlg.ok.state())
+                self.assertIn('svchost', dlg.warn.cget('text'))
                 dlg.var_services.set('wuauserv')
                 self.assertNotIn('disabled', dlg.ok.state())
 
                 dlg.var_program.set(r'%SystemRoot%\explorer.exe')
                 self.assertNotIn('disabled', dlg.ok.state())
+
+            # Отказ в подтверждении не блокирует ядро и не закрывает окно
+            dlg.var_program.set(r'C:\Windows\System32\ntoskrnl.exe')
+            with mock.patch('fwgui.messagebox.askyesno', return_value=False) as ask:
+                dlg._submit()
+                ask.assert_called_once()
+                self.assertTrue(dlg.winfo_exists())
+                self.assertEqual(self.backend.rules, {})
+
+            # Подтверждение создаёт правило для System и закрывает окно
+            with mock.patch('fwgui.messagebox.askyesno', return_value=True) as ask:
+                dlg._submit()
+                ask.assert_called_once()
+            # Дождаться завершения фоновой задачи FirewallManager
+            self.fw.refresh().result()
+            self.assertEqual({r.program for r in self.backend.rules.values()}, {'System'})
         finally:
-            dlg.destroy()
+            if dlg.winfo_exists():
+                dlg.destroy()
+
+    def test_kernel_status_candidates_and_listening_ports_visible(self):
+        # По умолчанию localhost не скрывается
+        self.assertFalse(self.app.var_hide_lo.get())
+
+        m = self.monitor.model
+        m.sync_processes({4: ('System', 0), 777: ('server.exe', 1), 888: ('idle.exe', 1)}, now=10.0)
+        m.fill_details(m.by_pid[4].uid, {'path': r'C:\Windows\System32\ntoskrnl.exe', 'started': 1.0})
+        m.fill_details(m.by_pid[777].uid, {'path': r'C:\Srv\server.exe', 'started': 5.0})
+        m.fill_details(m.by_pid[888].uid, {'path': r'C:\App\idle.exe', 'started': 6.0})
+        # server.exe ещё не передал ни байта, но слушает TCP-порты 8080 (0.0.0.0) и 9000 (127.0.0.1)
+        m.sync_tcp([(777, 2, '0.0.0.0', 8080, '0.0.0.0', 0),
+                    (777, 2, '127.0.0.1', 9000, '0.0.0.0', 0)], 10.0)
+        m.on_traffic(4, 'TCP', True, 200, _v4('192.168.1.10'), _port(445),
+                     _v4('192.168.1.5'), _port(50000), 10.1)
+        m.process_pending()
+
+        # System и даже простаивающий idle.exe доступны в кандидатах на запрет
+        cand_paths = {c[1] for c in self.app.block_candidates()}
+        self.assertIn('System', cand_paths)
+        self.assertIn(r'C:\Srv\server.exe', cand_paths)
+        self.assertIn(r'C:\App\idle.exe', cand_paths)
+
+        # Блокировка System видна в статусе для PID 4 и PID 0
+        self.fw.block('System').result()
+        self.assertEqual(self.app._firewall_status(r'C:\Windows\System32\ntoskrnl.exe', '', 4),
+                         ('blocked', 'запрещена'))
+        self.assertEqual(self.app._firewall_status('', '', 0), ('blocked', 'запрещена'))
+
+        # server.exe виден в таблице даже без трафика и показывает слушающие порты в подробностях
+        self.app.refresh(tick=False)
+        srv_iid = 'p%d' % m.by_pid[777].uid
+        self.assertIn(srv_iid, self.app.tree.get_children(''))
+        status_text = self.app.tree.item(srv_iid, 'values')[2]
+        self.assertIn('слушает:', status_text)
+        self.app.tree.selection_set(srv_iid)
+        self.app._on_select()
+        details = self.app.details.get('1.0', 'end')
+        self.assertIn('0.0.0.0:8080', details)
+        self.assertIn('127.0.0.1:9000', details)
+
+        # С галочкой «Не учитывать localhost» локальный слушающий сокет скрывается
+        self.app.var_hide_lo.set(True)
+        self.app.refresh(tick=False)
+        details = self.app.details.get('1.0', 'end')
+        self.assertIn('0.0.0.0:8080', details)
+        self.assertNotIn('127.0.0.1:9000', details)
+
+        # Поиск по слушающему порту находит server.exe
+        self.app.var_search.set('8080')
+        self.app.refresh(tick=False)
+        self.assertEqual(self.app.tree.get_children(''), (srv_iid,))
 
     def test_window_title_has_version_2_0_N(self):
         self.assertIn('Netmon 2.0.N', self.root.title())

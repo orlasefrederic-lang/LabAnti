@@ -5,8 +5,8 @@ import sys
 import time
 
 from firewall import (FirewallError, apply_block, block_plan, check_blockable, clean_path,
-                      describe_state, directions_label, entries_plan, entry_key, group_rules,
-                      normalize_path, split_services, verify_block, verify_disabled,
+                      describe_state, directions_label, entries_plan, entry_key, firewall_program,
+                      group_rules, normalize_path, split_services, verify_block, verify_disabled,
                       verify_present, verify_removed, warnings_for)
 from model import Model, display_name, group_views
 from util import RateTracker, fmt_bytes, fmt_datetime, fmt_rate, fmt_time, ip_category
@@ -161,7 +161,7 @@ def run_firewall_cli(backend, args):
     services = [s for item in (args.service or ()) for s in split_services(item)]
     code = 0
     if args.block:
-        path = clean_path(args.block)
+        path = firewall_program(args.block)
         error = check_blockable(path, services)
         if error:
             print(error)

@@ -4,8 +4,9 @@ import ntpath
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from firewall import (check_blockable, clean_path, directions_label, normalize_path,
-                      split_services, warnings_for)
+from firewall import (check_blockable, clean_path, directions_label, firewall_program,
+                      has_critical_warning, is_abs_windows_path, normalize_path, split_services,
+                      warnings_for)
 
 FW_COLUMNS = [
     ('name', 'Программа', 220, 'w', False),
@@ -163,7 +164,8 @@ class FirewallTab:
             menu.add_separator()
             menu.add_command(label='Копировать путь', command=lambda: self.app._copy(prog))
             menu.add_command(label='Открыть папку программы',
-                             command=lambda: self.app.reveal_path(prog))
+                             command=lambda: self.app.reveal_path(prog),
+                             state='normal' if is_abs_windows_path(prog) else 'disabled')
         menu.tk_popup(event.x_root, event.y_root)
 
     # ------------------------------------------------------------ действия
@@ -210,7 +212,7 @@ class BlockDialog(tk.Toplevel):
         body = ttk.Frame(self, padding=14)
         body.pack(fill='both', expand=True)
         body.columnconfigure(0, weight=1)
-        ttk.Label(body, text='Программа — выберите из тех, что работали с сетью, или укажите файл .exe:'
+        ttk.Label(body, text='Программа — выберите из списка, укажите файл .exe или введите System (ядро Windows):'
                   ).grid(row=0, column=0, columnspan=2, sticky='w')
         self.var_program = tk.StringVar()
         self.combo = ttk.Combobox(body, textvariable=self.var_program, width=90,
@@ -224,8 +226,10 @@ class BlockDialog(tk.Toplevel):
         self.svc_frame = ttk.Frame(body)
         self.svc_frame.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(8, 0))
         self.svc_frame.columnconfigure(1, weight=1)
-        ttk.Label(self.svc_frame, text='svchost.exe — общий процесс для служб Windows, поэтому запрет '
-                  'ставится на отдельные службы.').grid(row=0, column=0, columnspan=2, sticky='w')
+        ttk.Label(self.svc_frame,
+                  text='svchost.exe — общий процесс для служб Windows. Укажите службы для точечного '
+                       'запрета или оставьте поле пустым, чтобы запретить весь svchost.exe целиком.',
+                  justify='left', wraplength=640).grid(row=0, column=0, columnspan=2, sticky='w')
         ttk.Label(self.svc_frame, text='Службы (через запятую):').grid(row=1, column=0, sticky='w')
         self.var_services = tk.StringVar()
         ttk.Entry(self.svc_frame, textvariable=self.var_services).grid(row=1, column=1, sticky='ew',
@@ -253,7 +257,9 @@ class BlockDialog(tk.Toplevel):
         self.bind('<Escape>', lambda e: self.destroy())
 
         if initial:
-            label = next((c[0] for c in candidates if c[1] == initial[0] and c[2] == initial[1]), None)
+            init_norm = normalize_path(initial[0])
+            label = next((c[0] for c in candidates
+                          if normalize_path(c[1]) == init_norm and c[2] == initial[1]), None)
             self.var_program.set(label or initial[0])
             self.var_services.set(initial[1] or '')
         self._changed()
@@ -288,13 +294,18 @@ class BlockDialog(tk.Toplevel):
         if label is not None and label != self._last_choice:
             self.var_services.set(services or '')   # новая программа из списка — её службы
         self._last_choice = label
-        self.path_label.configure(text=path if label else '')
+        target = firewall_program(path, pid)
+        if target == 'System':
+            self.path_label.configure(text='Правило Брандмауэра Windows: System (ядро Windows)')
+        else:
+            self.path_label.configure(text=path if label else '')
         if self._is_svchost(path):
             self.svc_frame.grid()
         else:
             self.svc_frame.grid_remove()
-        error = check_blockable(path, self._services(path), pid)
-        notes = [] if error else warnings_for(path, self._services(path))
+        cur_services = self._services(path)
+        error = check_blockable(path, cur_services, pid)
+        notes = [] if error else warnings_for(path, cur_services, pid)
         self.warn.configure(text=error or '\n'.join('⚠ ' + n for n in notes))
         self.ok.state(['disabled'] if error else ['!disabled'])
 
@@ -308,8 +319,13 @@ class BlockDialog(tk.Toplevel):
         if error:
             messagebox.showerror('Нельзя запретить', error, parent=self)
             return
+        if has_critical_warning(path, services, pid):
+            notes = warnings_for(path, services, pid)
+            msg = '\n\n'.join(notes) + '\n\nВсё равно запретить доступ в сеть?'
+            if not messagebox.askyesno('Подтвердите запрет', msg, parent=self):
+                return
         directions = ('out', 'in') if self.var_dir.get() == 'both' else ('out',)
-        self.manager.block(path, services, directions)
+        self.manager.block(firewall_program(path, pid), services, directions)
         if self.on_submit:
             self.on_submit()
         self.destroy()

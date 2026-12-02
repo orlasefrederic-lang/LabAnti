@@ -83,16 +83,6 @@ def expand_path(path):
     return _ENV_RE.sub(_env_lookup, cleaned).replace('/', '\\')
 
 
-def normalize_path(path):
-    """Путь для сравнения: переменные %SystemRoot% раскрыты, регистр не важен."""
-    return expand_path(path).lower()
-
-
-def is_abs_windows_path(path):
-    """Полный путь Windows (C:\\... или \\\\сервер\\ресурс\\...) с учётом %SystemRoot%."""
-    return bool(_ABS_WIN_RE.match(expand_path(path)))
-
-
 def is_kernel_process(program, pid=None):
     """True для ядра Windows (System / PID 0 / PID 4 / ntoskrnl.exe)."""
     if pid in (0, 4):
@@ -100,7 +90,33 @@ def is_kernel_process(program, pid=None):
     cleaned = clean_path(program).lower()
     if cleaned == 'system':
         return True
-    return ntpath.basename(normalize_path(program)) in KERNEL_IMAGES
+    return ntpath.basename(expand_path(program).lower()) in KERNEL_IMAGES
+
+
+def firewall_program(program, pid=None):
+    """Значение параметра -Program для Брандмауэра Windows.
+
+    Для ядра Windows (PID 0/4, System, ntoskrnl.exe) брандмауэр Windows
+    использует специальное значение «System».
+    """
+    if is_kernel_process(program, pid):
+        return 'System'
+    return clean_path(program)
+
+
+def normalize_path(path):
+    """Путь для сравнения: переменные %SystemRoot% раскрыты, регистр не важен.
+
+    Ядро Windows (System и ntoskrnl.exe) приводится к единому ключу 'system'.
+    """
+    if is_kernel_process(path):
+        return 'system'
+    return expand_path(path).lower()
+
+
+def is_abs_windows_path(path):
+    """Полный путь Windows (C:\\... или \\\\сервер\\ресурс\\...) с учётом %SystemRoot%."""
+    return bool(_ABS_WIN_RE.match(expand_path(path)))
 
 
 def split_services(text):
@@ -117,7 +133,7 @@ def rule_id(program, service, direction):
 
 
 def rule_display_name(program, service, direction):
-    program = clean_path(program)
+    program = firewall_program(program)
     what = ntpath.basename(program) or program
     if service:
         what += ' (служба %s)' % service
@@ -126,7 +142,7 @@ def rule_display_name(program, service, direction):
 
 def block_plan(program, services=(), directions=('out', 'in')):
     """Описания правил, которые нужно создать."""
-    program = clean_path(program)
+    program = firewall_program(program)
     created = time.strftime('%d.%m.%Y %H:%M')
     plan = []
     for service in list(services) or ['']:
@@ -167,7 +183,8 @@ def check_services(services):
     for service in services:
         if service.lower() in RESERVED_SERVICE_NAMES:
             return ('«%s» — не имя службы: в правилах брандмауэра это значит «все службы». '
-                    'Укажите короткое имя конкретной службы, например wuauserv.' % service)
+                    'Чтобы запретить весь svchost.exe целиком, просто оставьте поле «Службы» '
+                    'пустым; для отдельной службы укажите её короткое имя, например wuauserv.' % service)
         if not _SERVICE_NAME_RE.match(service):
             return ('Недопустимое имя службы «%s». Нужно короткое имя (как в столбце «Имя» '
                     'оснастки services.msc), например wuauserv.' % service)
@@ -177,30 +194,47 @@ def check_services(services):
 
 
 def check_blockable(program, services, pid=None):
-    """Текст ошибки, если такую программу запрещать нельзя, иначе None."""
+    """Текст ошибки только для некорректного пути или имени службы, иначе None.
+
+    Ядро Windows (System / ntoskrnl.exe) и весь svchost.exe целиком разрешено
+    блокировать — пользователь полностью управляет своим компьютером (о рисках
+    предупреждает warnings_for).
+    """
     if is_kernel_process(program, pid):
-        return ('Это ядро Windows (System). Через него идут общие папки и служебный '
-                'трафик; запрет сломал бы сеть, поэтому он недоступен.')
+        return check_services(services)
     cleaned = clean_path(program)
     if not cleaned:
-        return 'Не указан файл программы. Выберите .exe кнопкой «Обзор…».'
+        return 'Не указан файл программы. Выберите .exe кнопкой «Обзор…» или введите System.'
     expanded = expand_path(cleaned)
     if not is_abs_windows_path(expanded):
-        return 'Нужен полный путь к файлу программы, например C:\\Program Files\\...\\app.exe.'
-    base = ntpath.basename(expanded)
-    if not base:
+        return 'Нужен полный путь к файлу программы (например C:\\Program Files\\...\\app.exe) или System.'
+    if not ntpath.basename(expanded):
         return 'Укажите путь к файлу программы (.exe), а не к папке.'
-    if base.lower() == 'svchost.exe' and not services:
-        return ('svchost.exe — общий процесс для служб Windows. Запрет его целиком отрежет от '
-                'сети почти всю систему. Укажите, каким службам запретить сеть.')
     return check_services(services)
 
 
-def warnings_for(program, services):
+def has_critical_warning(program, services=(), pid=None):
+    """True, если запрет затрагивает ядро Windows, весь svchost.exe или критическую службу."""
+    if is_kernel_process(program, pid):
+        return True
+    if ntpath.basename(normalize_path(program)) == 'svchost.exe' and not services:
+        return True
+    return any(s.lower() in CRITICAL_SERVICES for s in services)
+
+
+def warnings_for(program, services, pid=None):
     """Предупреждения, которые стоит показать перед созданием правил."""
     result = []
+    if is_kernel_process(program, pid):
+        result.append('Это ядро Windows (System): запрет перекроет общие папки (SMB) и служебный '
+                      'трафик ядра. В Брандмауэре Windows правило создаётся для «System».')
+        return result
     norm = normalize_path(program)
     base = ntpath.basename(norm)
+    if base == 'svchost.exe' and not services:
+        result.append('svchost.exe — общий процесс для многих служб Windows. Запрет его целиком '
+                      '(без указания конкретных служб) может отключить DNS, DHCP, обновления и '
+                      'часть сети; при необходимости запрет можно снять на вкладке «Брандмауэр».')
     for service in services:
         why = CRITICAL_SERVICES.get(service.lower())
         if why:
@@ -636,9 +670,10 @@ class FirewallManager:
         return self._submit(None, None, None, ())
 
     def block(self, program, services=(), directions=('out', 'in')):
-        program = clean_path(program)
+        program = firewall_program(program)
         services, directions = list(services), tuple(directions)
-        what = ntpath.basename(program) + (' (службы: %s)' % ', '.join(services) if services else '')
+        what = (ntpath.basename(program) or program) + (
+            ' (службы: %s)' % ', '.join(services) if services else '')
         result = {}
 
         def action():
