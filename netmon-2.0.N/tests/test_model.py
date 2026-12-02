@@ -1,0 +1,1204 @@
+"""Модель: учёт байт, направления, имена хостов, жизненный цикл процессов, история."""
+
+import contextlib
+import io
+import itertools
+import os
+import random
+import socket
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from model import Model, group_views  # noqa: E402
+from monitor import Monitor  # noqa: E402
+from storage import Storage  # noqa: E402
+from util import RateTracker, fmt_bytes, ip_category, ip_sort_key, parse_dns_results  # noqa: E402
+from winapi import parse_tcp_table_v4, parse_tcp_table_v6  # noqa: E402
+
+LOCAL = '192.168.1.5'
+
+
+def v4(ip):
+    return socket.inet_aton(ip)
+
+
+def port(n):
+    return n.to_bytes(2, 'big')
+
+
+def traffic(model, pid, remote, rport, lport, sent=0, recv=0, proto='TCP', ts=1000.0,
+            local=LOCAL):
+    if sent:
+        model.on_traffic(pid, proto, True, sent, v4(remote), port(rport), v4(local), port(lport), ts)
+    if recv:
+        model.on_traffic(pid, proto, False, recv, v4(remote), port(rport), v4(local), port(lport), ts)
+
+
+def proc_by_pid(model, pid):
+    return model.by_pid[pid]
+
+
+class TrafficTest(unittest.TestCase):
+    def setUp(self):
+        self.m = Model()
+        self.m.resolve_names = False
+        self.m.local_ips.add(LOCAL)
+
+    def test_aggregation(self):
+        traffic(self.m, 100, '1.2.3.4', 443, 50000, sent=100, recv=1000)
+        traffic(self.m, 100, '1.2.3.4', 443, 50001, sent=50, ts=1001)   # другое соединение
+        traffic(self.m, 100, '5.6.7.8', 53, 50002, sent=40, recv=80, proto='UDP')
+        self.m.process_pending()
+        p = proc_by_pid(self.m, 100)
+        self.assertEqual((p.sent, p.recv), (190, 1080))
+        ep = p.endpoints[('TCP', '1.2.3.4', 443, False)]
+        self.assertEqual((ep.sent, ep.recv, ep.psent, ep.precv), (150, 1000, 2, 1))
+        self.assertEqual((ep.first, ep.last), (1000.0, 1001))
+        self.assertEqual(len(p.endpoints), 2)
+
+    def test_out_of_order_packets_preserve_min_first_and_max_last(self):
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=10.0)
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=20, ts=20.0)
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=5, ts=5.0)
+        self.m.process_pending()
+        ep = proc_by_pid(self.m, 100).endpoints[('TCP', '1.1.1.1', 443, False)]
+        self.assertEqual((ep.first, ep.last, ep.sent), (5.0, 20.0, 35))
+
+    def test_remote_address_is_never_guessed_from_local_list(self):
+        self.m.on_traffic(7, 'UDP', False, 60, v4('8.8.8.8'), port(53), v4('10.8.0.2'),
+                          port(55000), 1.0)
+        self.m.on_traffic(7, 'TCP', True, 10, v4(LOCAL), port(445), v4('10.8.0.2'), port(50000), 1.0)
+        self.m.process_pending()
+        eps = proc_by_pid(self.m, 7).endpoints
+        self.assertEqual(set(eps), {('UDP', '8.8.8.8', 53, False), ('TCP', LOCAL, 445, False)})
+        self.assertIn('10.8.0.2', self.m.local_ips)
+
+    def test_own_multicast_echo_is_shown_as_group(self):
+        traffic(self.m, 8, '239.255.255.250', 3702, 3702, sent=100, proto='UDP')
+        self.m.on_traffic(8, 'UDP', False, 100, v4(LOCAL), port(3702), v4('239.255.255.250'),
+                          port(3702), 1000.0)
+        self.m.on_traffic(8, 'UDP', False, 50, v4('192.168.1.77'), port(3702),
+                          v4('239.255.255.250'), port(3702), 1000.0)
+        self.m.process_pending()
+        eps = proc_by_pid(self.m, 8).endpoints
+        group = eps[('UDP', '239.255.255.250', 3702, False)]
+        self.assertEqual((group.sent, group.recv), (100, 100))
+        self.assertEqual(eps[('UDP', '192.168.1.77', 3702, False)].recv, 50)
+        self.assertNotIn('239.255.255.250', self.m.local_ips)
+
+    def test_inbound_by_listen_table_and_accept(self):
+        self.m.sync_tcp([(200, 2, '0.0.0.0', 8080, '0.0.0.0', 0)], 0)
+        traffic(self.m, 200, '192.168.1.77', 51515, 8080, recv=500)
+        traffic(self.m, 200, '140.82.121.4', 443, 50100, sent=5)
+        self.m.on_accept(201, port(9000), 1000.0)
+        traffic(self.m, 201, '10.0.0.8', 60000, 9000, sent=7)
+        self.m.process_pending()
+        eps = proc_by_pid(self.m, 200).endpoints
+        self.assertIn(('TCP', '192.168.1.77', 8080, True), eps)
+        self.assertIn(('TCP', '140.82.121.4', 443, False), eps)
+        self.assertIn(('TCP', '10.0.0.8', 9000, True), proc_by_pid(self.m, 201).endpoints)
+
+    def test_udp_direction_heuristic(self):
+        traffic(self.m, 300, '192.168.1.40', 55000, 53, recv=60, proto='UDP')
+        traffic(self.m, 300, '192.168.1.1', 53, 55001, sent=60, proto='UDP')
+        self.m.process_pending()
+        eps = proc_by_pid(self.m, 300).endpoints
+        self.assertIn(('UDP', '192.168.1.40', 53, True), eps)
+        self.assertIn(('UDP', '192.168.1.1', 53, False), eps)
+
+    def test_loopback_accounting_and_search(self):
+        traffic(self.m, 400, '127.0.0.1', 9150, 50000, sent=1000, local='127.0.0.1')
+        traffic(self.m, 400, '8.8.8.8', 443, 50001, sent=10)
+        self.m.process_pending()
+        p = proc_by_pid(self.m, 400)
+        self.assertEqual((p.sent, p.lo_sent, p.lo_eps), (1010, 1000, 1))
+        self.assertEqual(self.m.uids_matching_endpoints('127.0.0.1', skip_loopback=False), {p.uid})
+        self.assertEqual(self.m.uids_matching_endpoints('127.0.0.1', skip_loopback=True), set())
+        self.assertEqual(self.m.uids_matching_endpoints('8.8.8.8', skip_loopback=True), {p.uid})
+
+    def test_dns_names(self):
+        self.m.on_dns(500, 'GitHub.com.', 'type:  5 x.net;::ffff:140.82.121.4;', 0)
+        traffic(self.m, 500, '140.82.121.4', 443, 50000, sent=1)
+        traffic(self.m, 501, '140.82.121.4', 443, 50001, sent=1)
+        traffic(self.m, 502, '151.101.1.1', 443, 50002, sent=1)
+        self.m.process_pending()
+        ep = proc_by_pid(self.m, 500).endpoints[('TCP', '140.82.121.4', 443, False)]
+        self.assertEqual((ep.host, ep.host_q), ('github.com', 2))
+        other = proc_by_pid(self.m, 501).endpoints[('TCP', '140.82.121.4', 443, False)]
+        self.assertEqual((other.host, other.host_q), ('github.com', 1))
+        late = proc_by_pid(self.m, 502).endpoints[('TCP', '151.101.1.1', 443, False)]
+        self.assertEqual(late.host, '')
+        self.m.on_dns(502, 'pypi.org', '151.101.1.1;', 0)
+        self.m.process_pending()
+        self.assertEqual((late.host, late.host_q), ('pypi.org', 2))
+
+    def test_rdns_requests(self):
+        self.m.resolve_names = True
+        traffic(self.m, 600, '8.8.4.4', 443, 50000, sent=1)
+        traffic(self.m, 600, '127.0.0.1', 1, 50001, sent=1, local='127.0.0.1')
+        self.m.process_pending()
+        self.assertEqual(self.m.take_rdns_wanted(), ['8.8.4.4'])
+        self.assertEqual(self.m.take_rdns_wanted(), [])
+        self.m.on_rdns('8.8.4.4', 'dns.google')
+        ep = proc_by_pid(self.m, 600).endpoints[('TCP', '8.8.4.4', 443, False)]
+        self.assertEqual((ep.host, ep.host_q), ('dns.google', 0))
+
+
+class LifecycleTest(unittest.TestCase):
+    def setUp(self):
+        self.m = Model()
+        self.m.resolve_names = False
+        self.m.nt_path = lambda p: p.replace('\\Device\\HarddiskVolume3', 'C:')
+
+    def _fresh(self):
+        self.m = Model()
+        self.m.resolve_names = False
+        return self.m
+
+    def test_start_traffic_stop(self):
+        self.m.on_process_start(900, 10.0, '\\Device\\HarddiskVolume3\\Windows\\curl.exe')
+        traffic(self.m, 900, '93.184.215.14', 443, 50000, recv=5000, ts=10.5)
+        self.m.on_process_stop(900, 11.0)
+        traffic(self.m, 900, '93.184.215.14', 443, 50000, recv=100, ts=10.9)
+        self.m.process_pending()
+        p = proc_by_pid(self.m, 900)
+        self.assertEqual((p.name, p.path), ('curl.exe', 'C:\\Windows\\curl.exe'))
+        self.assertEqual((p.recv, p.started, p.ended), (5100, 10.0, 11.0))
+
+    def test_pid_reuse_creates_new_record(self):
+        self.m.on_process_start(1000, 10.0, 'C:\\a.exe')
+        traffic(self.m, 1000, '1.1.1.1', 443, 50000, sent=1, ts=11)
+        self.m.on_process_stop(1000, 12.0)
+        self.m.on_process_start(1000, 20.0, 'C:\\b.exe')
+        traffic(self.m, 1000, '1.1.1.1', 443, 50000, sent=2, ts=21)
+        self.m.process_pending()
+        names = sorted((p.name, p.sent, p.ended is None) for p in self.m.procs.values())
+        self.assertEqual(names, [('a.exe', 1, False), ('b.exe', 2, True)])
+
+    def test_traffic_arriving_before_stop_and_start_in_same_batch(self):
+        self.m.on_process_start(100, 1.0, 'C:\\old.exe')
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=10.0)
+        traffic(self.m, 100, '2.2.2.2', 443, 50001, sent=25, ts=15.0)
+        self.m.on_process_stop(100, 11.0)
+        self.m.on_process_start(100, 12.0, 'C:\\new.exe')
+        self.m.process_pending()
+        by_name = {p.name: p for p in self.m.procs.values()}
+        self.assertEqual((by_name['old.exe'].sent, by_name['old.exe'].ended), (10, 11.0))
+        self.assertEqual((by_name['new.exe'].sent, by_name['new.exe'].ended), (25, None))
+
+    def test_stolen_stop_reclaimed_in_separate_and_single_batches(self):
+        # Все 24 перестановки 2 процессов в одной пачке
+        events = [('start', 10.0, 'C:\\p1.exe'), ('stop', 11.0, None),
+                  ('start', 12.0, 'C:\\p2.exe'), ('stop', 13.0, None)]
+        for perm in itertools.permutations(events):
+            m = self._fresh()
+            for kind, ts, path in perm:
+                if kind == 'start':
+                    m.on_process_start(100, ts, path)
+                else:
+                    m.on_process_stop(100, ts)
+            m.process_pending()
+            got = {p.name: (p.started, p.ended) for p in m.procs.values()}
+            self.assertEqual(got, {'p1.exe': (10.0, 11.0), 'p2.exe': (12.0, 13.0)}, perm)
+
+        # Раздельные пачки: stop(13.0) пришёл раньше start(12.0) и stop(11.0)
+        for seq in (
+            [('start', 10.0, 'C:\\p1.exe'), ('stop', 13.0, None),
+             ('start', 12.0, 'C:\\p2.exe'), ('stop', 11.0, None)],
+            [('stop', 13.0, None), ('start', 10.0, 'C:\\p1.exe'),
+             ('stop', 11.0, None), ('start', 12.0, 'C:\\p2.exe')],
+            [('start', 10.00, 'C:\\p1.exe'), ('stop', 10.03, None),
+             ('start', 10.02, 'C:\\p2.exe'), ('stop', 10.01, None)],
+        ):
+            m = self._fresh()
+            for kind, ts, path in seq:
+                if kind == 'start':
+                    m.on_process_start(100, ts, path)
+                else:
+                    m.on_process_stop(100, ts)
+                m.process_pending()
+            by_name = {p.name: (p.started, p.ended, p.end_exact) for p in m.procs.values()}
+            self.assertTrue(by_name['p1.exe'][2] and by_name['p2.exe'][2], seq)
+            self.assertLess(by_name['p1.exe'][1], by_name['p2.exe'][0], seq)
+            self.assertGreater(by_name['p2.exe'][1], by_name['p2.exe'][0], seq)
+
+    def test_snapshot_then_late_start_event_is_same_process(self):
+        self.m.sync_processes({1100: ('app.exe', 1)}, now=50.0)
+        self.m.on_process_start(1100, 49.5, 'C:\\app.exe')
+        self.m.process_pending()
+        self.assertEqual(len(self.m.procs), 1)
+        self.assertEqual(proc_by_pid(self.m, 1100).path, 'C:\\app.exe')
+
+    def test_snapshot_ends_and_detects_reuse(self):
+        self.m.sync_processes({1: ('a.exe', 0), 2: ('b.exe', 0)}, now=1.0)
+        self.m.sync_processes({1: ('a.exe', 0)}, now=2.0)
+        old_b = [p for p in self.m.procs.values() if p.pid == 2][0]
+        self.assertEqual(old_b.ended, 2.0)
+        self.m.sync_processes({1: ('a.exe', 0), 2: ('b.exe', 0)}, now=3.0)
+        self.m.sync_processes({1: ('c.exe', 0), 2: ('b.exe', 0)}, now=4.0)
+        self.assertEqual(len(self.m.procs), 4)
+        self.assertEqual(proc_by_pid(self.m, 1).name, 'c.exe')
+
+    def test_zombie_does_not_duplicate(self):
+        self.m.sync_processes({5: ('z.exe', 0)}, now=1.0)
+        self.m.on_process_stop(5, 1.5)
+        self.m.process_pending()
+        self.m.sync_processes({5: ('z.exe', 0)}, now=2.0)
+        self.assertEqual(len(self.m.procs), 1)
+
+    def test_special_pids(self):
+        self.m.sync_processes({0: ('[System Process]', 0), 4: ('System', 0)}, now=1.0)
+        self.m.sync_processes({0: ('[System Process]', 0), 4: ('System', 0)}, now=2.0)
+        self.assertEqual(len(self.m.procs), 2)
+        self.assertEqual(proc_by_pid(self.m, 0).name, 'Ядро (PID 0)')
+
+    def test_svchost_want_services_and_service_merge(self):
+        # 1. Имя svchost.exe узнаётся позже в fill_details
+        traffic(self.m, 500, '1.1.1.1', 443, 50000, sent=10, ts=10.0)
+        self.m.process_pending()
+        self.assertFalse(self.m.want_services())
+        self.m.fill_details(proc_by_pid(self.m, 500).uid,
+                            {'path': r'C:\Windows\System32\svchost.exe', 'started': 9.0}, now=10.5)
+        self.assertTrue(self.m.want_services())
+        self.m.set_services({500: ['BITS', 'wuauserv']})
+        self.assertFalse(self.m.want_services())
+        self.assertEqual(proc_by_pid(self.m, 500).services, 'BITS, wuauserv')
+        # Остановка wuauserv не стирает её из записи работающего svchost
+        self.m.set_services({500: ['BITS']})
+        self.assertEqual(proc_by_pid(self.m, 500).services, 'BITS, wuauserv')
+
+        # 2. Имя svchost.exe узнаётся позже в sync_processes
+        traffic(self.m, 501, '1.1.1.1', 443, 50001, sent=10, ts=11.0)
+        self.m.process_pending()
+        self.assertFalse(self.m.want_services())
+        self.m.sync_processes({500: ('svchost.exe', 1), 501: ('svchost.exe', 1)}, now=11.5)
+        self.assertTrue(self.m.want_services())
+
+    def test_details_and_tcp_table(self):
+        self.m.sync_processes({77: ('svc.exe', 1)}, now=1.0)
+        self.assertEqual(self.m.pending_details(), [(1, 77)])
+        self.m.fill_details(1, {'path': 'C:\\S\\svc.exe', 'started': 0.5, 'cmdline': 'svc -x'})
+        self.assertEqual(self.m.pending_details(), [])
+        rows = [(77, 5, LOCAL, 50000, '1.2.3.4', 443), (77, 5, LOCAL, 50001, '1.2.3.4', 443),
+                (77, 11, LOCAL, 50002, '5.5.5.5', 80), (0, 11, LOCAL, 50003, '6.6.6.6', 80)]
+        self.m.sync_tcp(rows, 3.0)
+        p = proc_by_pid(self.m, 77)
+        ep = p.endpoints[('TCP', '1.2.3.4', 443, False)]
+        self.assertEqual((ep.state, ep.conns, p.conns), ('ESTABLISHED', 2, 3))
+        self.assertNotIn(0, self.m.by_pid)
+        self.m.sync_tcp([], 4.0)
+        self.assertEqual((ep.state, ep.conns), ('', 0))
+
+    def test_details_of_new_pid_owner_do_not_touch_old_record(self):
+        self.m.on_process_start(100, 1.0, 'C:\\old.exe')
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=2.0)
+        self.m.on_process_stop(100, 3.0)
+        self.m.process_pending()
+        old = proc_by_pid(self.m, 100)
+        self.assertEqual(self.m.pending_details(), [])
+        self.m.fill_details(old.uid, {'path': 'C:\\new.exe', 'started': 4.0}, now=5.0)
+        self.assertEqual((old.name, old.path, old.started, old.ended, old.sent),
+                         ('old.exe', 'C:\\old.exe', 1.0, 3.0, 10))
+
+    def test_details_from_reused_pid_start_a_new_record(self):
+        self.m.sync_processes({7: ('app.exe', 1)}, now=100.0)
+        (uid, pid), = self.m.pending_details()
+        traffic(self.m, 7, '1.1.1.1', 443, 50000, sent=10, ts=101.0)
+        self.m.process_pending()
+        self.m.fill_details(uid, {'path': 'C:\\other.exe', 'started': 150.0}, now=151.0)
+        old = self.m.procs[uid]
+        new = proc_by_pid(self.m, 7)
+        self.assertIsNot(old, new)
+        self.assertEqual((old.name, old.path, old.sent), ('app.exe', '', 10))
+        self.assertTrue(old.ended >= 101.0)
+        self.assertEqual((new.name, new.started, new.ended, new.sent), ('other.exe', 150.0, None, 0))
+
+    def test_details_name_mismatch_without_start_time(self):
+        self.m.sync_processes({7: ('app.exe', 1)}, now=100.0)
+        (uid, pid), = self.m.pending_details()
+        self.m.fill_details(uid, {'path': '\\Device\\HarddiskVolume3\\b.exe'}, now=101.0)
+        self.assertEqual(self.m.procs[uid].name, 'app.exe')
+        self.assertEqual(proc_by_pid(self.m, 7).name, 'b.exe')
+
+    def test_accept_ports_belong_to_instance(self):
+        self.m.on_process_start(100, 1.0, 'C:\\old.exe')
+        self.m.on_accept(100, port(50000), 1.5)
+        self.m.on_process_stop(100, 2.0)
+        self.m.on_process_start(100, 5.0, 'C:\\new.exe')
+        traffic(self.m, 100, '8.8.8.8', 443, 50000, sent=10, ts=6.0)
+        self.m.process_pending()
+        self.assertEqual(list(proc_by_pid(self.m, 100).endpoints), [('TCP', '8.8.8.8', 443, False)])
+
+    def test_connections_reset_when_process_ends(self):
+        self.m.sync_processes({7: ('a.exe', 1)}, now=1.0)
+        self.m.sync_tcp([(7, 5, LOCAL, 50000, '1.2.3.4', 443)], 1.0)
+        self.m.on_process_stop(7, 2.0)
+        self.m.on_process_start(7, 3.0, 'C:\\b.exe')
+        self.m.process_pending()
+        self.m.sync_processes({7: ('b.exe', 1)}, now=4.0)
+        self.m.sync_tcp([], 4.0)
+        self.assertEqual(sorted((p.name, p.conns) for p in self.m.procs.values()),
+                         [('a.exe', 0), ('b.exe', 0)])
+
+    def test_late_packet_goes_to_previous_instance(self):
+        self.m.on_process_start(100, 1.0, 'C:\\old.exe')
+        self.m.on_process_stop(100, 3.0)
+        self.m.on_process_start(100, 10.0, 'C:\\new.exe')
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=7, ts=2.5)
+        traffic(self.m, 100, '2.2.2.2', 443, 50001, sent=9, ts=11.0)
+        self.m.process_pending()
+        by_name = {p.name: p for p in self.m.procs.values()}
+        self.assertEqual((by_name['old.exe'].sent, by_name['new.exe'].sent), (7, 9))
+
+    def test_traffic_after_exit_belongs_to_new_owner(self):
+        self.m.on_process_start(100, 1.0, 'C:\\old.exe')
+        self.m.on_process_stop(100, 3.0)
+        traffic(self.m, 100, '2.2.2.2', 443, 50001, sent=9, ts=8.0)
+        self.m.on_process_start(100, 7.9, 'C:\\new.exe')
+        self.m.process_pending()
+        by_name = {p.name: p for p in self.m.procs.values()}
+        self.assertEqual(sorted(by_name), ['new.exe', 'old.exe'])
+        self.assertEqual((by_name['old.exe'].sent, by_name['new.exe'].sent), (0, 9))
+        self.assertEqual(by_name['new.exe'].started, 7.9)
+
+    def test_stop_event_after_next_start(self):
+        self.m.on_process_start(100, 1.0, 'C:\\old.exe')
+        self.m.on_process_start(100, 10.0, 'C:\\new.exe')
+        self.m.on_process_stop(100, 9.5)
+        self.m.process_pending()
+        by_name = {p.name: p for p in self.m.procs.values()}
+        self.assertEqual((by_name['old.exe'].ended, by_name['new.exe'].ended), (9.5, None))
+
+    def test_late_stop_does_not_end_newer_instance_without_start_time(self):
+        self.m.on_process_start(100, 1.0, 'C:\\old.exe')
+        self.m.process_pending()
+        self.m.sync_processes({100: ('new.exe', 1)}, now=12.0)
+        self.m.on_process_stop(100, 10.0)
+        self.m.process_pending()
+        by_name = {p.name: p for p in self.m.procs.values()}
+        self.assertEqual((by_name['old.exe'].ended, by_name['new.exe'].ended), (10.0, None))
+
+    def test_empty_snapshot_is_ignored(self):
+        self.m.sync_processes({7: ('a.exe', 1)}, now=1.0)
+        self.m.sync_processes({}, now=2.0)
+        self.assertIsNone(proc_by_pid(self.m, 7).ended)
+
+    def test_dead_pid_in_tcp_table_is_not_a_new_process(self):
+        self.m.sync_processes({7: ('a.exe', 1), 8: ('b.exe', 1)}, now=1.0)
+        self.m.sync_processes({8: ('b.exe', 1)}, now=2.0)
+        self.m.sync_tcp([(7, 8, LOCAL, 50000, '1.2.3.4', 443)], 2.0)
+        self.assertEqual(len([p for p in self.m.procs.values() if p.pid == 7]), 1)
+
+    def _fast_reuse(self, gap, new_name):
+        self.m.sync_processes({100: ('old.exe', 1)}, now=100.0)
+        uid = proc_by_pid(self.m, 100).uid
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=100.1)
+        self.m.process_pending()
+        self.m.fill_details(uid, {'path': 'C:\\%s' % new_name, 'started': 100.0 + gap},
+                            now=100.0 + gap + 0.1)
+        return self.m.procs[uid], proc_by_pid(self.m, 100)
+
+    def test_fast_pid_reuse_by_other_exe(self):
+        for gap in (0.1, 0.5, 1.9):
+            self._fresh()
+            old, new = self._fast_reuse(gap, 'new.exe')
+            self.assertIsNot(old, new, gap)
+            self.assertEqual((old.name, old.sent), ('old.exe', 10), gap)
+            self.assertEqual((new.name, new.started, new.sent), ('new.exe', 100.0 + gap, 0), gap)
+
+    def test_fast_pid_reuse_by_same_exe(self):
+        for gap in (0.1, 0.5, 1.9):
+            self._fresh()
+            old, new = self._fast_reuse(gap, 'old.exe')
+            self.assertIsNot(old, new, gap)
+            self.assertEqual((old.sent, new.sent), (10, 0), gap)
+
+    def test_details_of_the_same_process_are_accepted(self):
+        self.m.sync_processes({100: ('app.exe', 1)}, now=100.0)
+        uid = proc_by_pid(self.m, 100).uid
+        self.m.fill_details(uid, {'path': 'C:\\App.EXE', 'started': 99.99}, now=100.2)
+        self.assertEqual(len(self.m.procs), 1)
+        self.assertEqual((proc_by_pid(self.m, 100).path, proc_by_pid(self.m, 100).started),
+                         ('C:\\App.EXE', 99.99))
+        self.m.on_process_start(200, 50.0, 'C:\\b.exe')
+        self.m.process_pending()
+        b = proc_by_pid(self.m, 200)
+        self.m.fill_details(b.uid, {'path': 'C:\\b.exe', 'started': 50.01}, now=60.0)
+        self.assertIs(proc_by_pid(self.m, 200), b)
+
+    def test_late_packet_with_same_addresses(self):
+        for order in ([(2.5, 7), (11.0, 9)], [(11.0, 9), (2.5, 7)]):
+            m = self._fresh()
+            m.on_process_start(100, 1.0, 'C:\\old.exe')
+            m.on_process_stop(100, 3.0)
+            m.on_process_start(100, 10.0, 'C:\\new.exe')
+            for ts, size in order:
+                traffic(m, 100, '1.1.1.1', 443, 50000, sent=size, ts=ts)
+            m.process_pending()
+            self.assertEqual({p.name: p.sent for p in m.procs.values()},
+                             {'old.exe': 7, 'new.exe': 9}, order)
+
+    def test_same_exe_name_in_other_directory(self):
+        for started in (100.4, None):
+            m = self._fresh()
+            m.on_process_start(100, 100.0, 'C:\\Old\\app.exe')
+            traffic(m, 100, '1.1.1.1', 443, 50000, sent=10, ts=100.1)
+            m.process_pending()
+            old = proc_by_pid(m, 100)
+            m.fill_details(old.uid, {'path': 'C:\\Other\\app.exe', 'started': started}, now=100.5)
+            new = proc_by_pid(m, 100)
+            self.assertIsNot(old, new, started)
+            self.assertEqual((old.path, old.started, old.sent), ('C:\\Old\\app.exe', 100.0, 10),
+                             started)
+            self.assertEqual((new.path, new.started, new.sent), ('C:\\Other\\app.exe', started, 0),
+                             started)
+
+    def test_same_full_path_started_right_after(self):
+        for gap in (0.1, 0.4):
+            m = self._fresh()
+            m.on_process_start(100, 100.0, 'C:\\App\\app.exe')
+            traffic(m, 100, '1.1.1.1', 443, 50000, sent=10, ts=100.05)
+            m.process_pending()
+            old = proc_by_pid(m, 100)
+            m.fill_details(old.uid, {'path': 'C:\\App\\app.exe', 'started': 100.0 + gap},
+                           now=100.0 + gap + 0.1)
+            new = proc_by_pid(m, 100)
+            self.assertIsNot(old, new, gap)
+            self.assertEqual((old.started, old.sent), (100.0, 10), gap)
+            self.assertEqual((new.path, new.started, new.sent),
+                             ('C:\\App\\app.exe', 100.0 + gap, 0), gap)
+
+    def test_second_start_of_same_exe_without_stop_event(self):
+        self.m.on_process_start(100, 100.0, 'C:\\App\\app.exe')
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=100.05)
+        self.m.on_process_start(100, 100.1, 'C:\\App\\app.exe')
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=9, ts=100.2)
+        self.m.on_process_stop(100, 100.08)
+        self.m.process_pending()
+        old, new = sorted(self.m.procs.values(), key=lambda p: p.started)
+        self.assertEqual((old.started, old.ended, old.sent), (100.0, 100.08, 10))
+        self.assertEqual((new.started, new.ended, new.sent), (100.1, None, 9))
+
+    def test_path_forms_that_cannot_be_compared_fall_back_to_name(self):
+        for etw_path, info_path in (('\\\\srv\\share\\app.exe', 'Z:\\app.exe'),
+                                    ('\\Device\\HarddiskVolume9\\App\\app.exe', 'C:\\App\\app.exe')):
+            m = self._fresh()
+            m.on_process_start(100, 100.0, etw_path)
+            m.process_pending()
+            proc = proc_by_pid(m, 100)
+            m.fill_details(proc.uid, {'path': info_path, 'started': 99.99}, now=100.5)
+            self.assertIs(proc_by_pid(m, 100), proc, etw_path)
+            self.assertEqual((len(m.procs), proc.path), (1, info_path), etw_path)
+
+    def test_delayed_packet_near_close_lifetimes(self):
+        for order in ([(2.9, 7), (3.2, 9)], [(3.2, 9), (2.9, 7)]):
+            m = self._fresh()
+            m.on_process_start(100, 1.0, 'C:\\old.exe')
+            m.on_process_stop(100, 3.0)
+            m.on_process_start(100, 3.1, 'C:\\new.exe')
+            for ts, size in order:
+                traffic(m, 100, '1.1.1.1', 443, 50000, sent=size, ts=ts)
+            m.process_pending()
+            self.assertEqual({p.name: p.sent for p in m.procs.values()},
+                             {'old.exe': 7, 'new.exe': 9}, order)
+
+    def test_packets_near_stop_and_start(self):
+        for ts, owner in ((2.99, 'old.exe'), (3.0, 'old.exe'), (3.04, 'old.exe'),
+                          (3.1, 'new.exe'), (3.11, 'new.exe')):
+            for edge_first in (True, False):
+                m = self._fresh()
+                m.on_process_start(100, 1.0, 'C:\\old.exe')
+                m.on_process_stop(100, 3.0)
+                m.on_process_start(100, 3.1, 'C:\\new.exe')
+                packets = [(2.0, 100), (5.0, 1000)]
+                packets.insert(0 if edge_first else 2, (ts, 1))
+                for when, size in packets:
+                    traffic(m, 100, '1.1.1.1', 443, 50000, sent=size, ts=when)
+                m.process_pending()
+                expected = {'old.exe': 100, 'new.exe': 1000}
+                expected[owner] += 1
+                self.assertEqual({p.name: p.sent for p in m.procs.values()}, expected,
+                                 (ts, edge_first))
+
+    def test_data_sent_right_after_exit_stays_with_process(self):
+        self.m.on_process_start(100, 1.0, 'C:\\old.exe')
+        self.m.on_process_stop(100, 3.0)
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=5, ts=3.2)
+        self.m.process_pending()
+        self.assertEqual([(p.name, p.sent) for p in self.m.procs.values()], [('old.exe', 5)])
+
+    def test_newer_instance_without_start_time_does_not_take_old_packet(self):
+        self.m.on_process_start(100, 1.0, 'C:\\old.exe')
+        self.m.on_process_stop(100, 3.0)
+        self.m.process_pending()
+        self.m.sync_processes({100: ('new.exe', 1)}, now=5.0)
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=7, ts=2.9)
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=9, ts=5.5)
+        self.m.process_pending()
+        self.assertEqual({p.name: p.sent for p in self.m.procs.values()},
+                         {'old.exe': 7, 'new.exe': 9})
+
+    def test_start_time_limits_previous_owner_end(self):
+        self.m.sync_processes({100: ('old.exe', 1)}, now=5.0)
+        self.m.sync_processes({1: ('other.exe', 0)}, now=10.0)
+        old = proc_by_pid(self.m, 100)
+        self.assertEqual(old.ended, 10.0)
+        self.m.on_process_start(100, 9.0, 'C:\\new.exe')
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=9, ts=9.5)
+        self.m.process_pending()
+        new = proc_by_pid(self.m, 100)
+        self.assertEqual((old.ended, old.sent, new.started, new.sent), (9.0, 0, 9.0, 9))
+
+    def test_start_right_after_explicit_stop(self):
+        for new_path in ('C:\\new.exe', 'C:\\old.exe'):
+            m = self._fresh()
+            m.on_process_start(100, 100.0, 'C:\\old.exe')
+            traffic(m, 100, '1.1.1.1', 443, 50000, sent=10, ts=100.005)
+            m.on_process_stop(100, 100.01)
+            m.on_process_start(100, 100.02, new_path)
+            traffic(m, 100, '1.1.1.1', 443, 50000, sent=9, ts=100.03)
+            m.process_pending()
+            old, new = sorted(m.procs.values(), key=lambda p: p.uid)
+            self.assertEqual((old.started, old.ended, old.sent), (100.0, 100.01, 10), new_path)
+            self.assertEqual((new.path, new.started, new.ended, new.sent),
+                             (new_path, 100.02, None, 9), new_path)
+            self.assertIs(proc_by_pid(m, 100), new, new_path)
+
+    def test_start_right_after_stop_of_record_from_traffic(self):
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=100.0)
+        self.m.on_process_stop(100, 100.01)
+        self.m.on_process_start(100, 100.02, 'C:\\new.exe')
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=9, ts=100.03)
+        self.m.process_pending()
+        old, new = sorted(self.m.procs.values(), key=lambda p: p.uid)
+        self.assertEqual((old.ended, old.sent), (100.01, 10))
+        self.assertEqual((new.name, new.started, new.ended, new.sent), ('new.exe', 100.02, None, 9))
+
+    def test_start_right_after_traffic_of_previous_owner(self):
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=100.0)
+        self.m.on_process_start(100, 100.02, 'C:\\new.exe')
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=9, ts=100.03)
+        self.m.on_process_stop(100, 100.01)
+        self.m.process_pending()
+        old, new = sorted(self.m.procs.values(), key=lambda p: p.uid)
+        self.assertEqual((old.ended, old.sent), (100.01, 10))
+        self.assertEqual((new.name, new.started, new.ended, new.sent), ('new.exe', 100.02, None, 9))
+
+    def test_late_start_of_record_from_traffic_is_merged(self):
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=5.0)
+        self.m.on_process_stop(100, 5.5)
+        self.m.process_pending()
+        self.m.on_process_start(100, 4.9, 'C:\\app.exe')
+        self.m.process_pending()
+        (p,) = self.m.procs.values()
+        self.assertEqual((p.name, p.started, p.ended, p.sent), ('app.exe', 4.9, 5.5, 10))
+
+    def test_late_start_of_older_instance_is_merged_into_it(self):
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=1.0)
+        self.m.on_process_stop(100, 3.0)
+        self.m.on_process_start(100, 3.1, 'C:\\new.exe')
+        self.m.process_pending()
+        self.m.on_process_start(100, 0.9, 'C:\\old.exe')
+        self.m.process_pending()
+        self.assertEqual(sorted((p.name, p.started, p.ended, p.sent) for p in self.m.procs.values()),
+                         [('new.exe', 3.1, None, 0), ('old.exe', 0.9, 3.0, 10)])
+
+    def test_start_is_checked_against_known_creation_time(self):
+        for created, same in ((9.6, True), (5.0, False)):
+            m = self._fresh()
+            m.sync_processes({100: ('app.exe', 1)}, now=10.0)
+            uid = proc_by_pid(m, 100).uid
+            m.fill_details(uid, {'path': 'C:\\app.exe', 'started': created}, now=10.0)
+            m.on_process_start(100, 9.61 if same else 10.02, 'C:\\app.exe')
+            traffic(m, 100, '1.1.1.1', 443, 50000, sent=9, ts=10.03)
+            m.process_pending()
+            procs = sorted(m.procs.values(), key=lambda p: p.uid)
+            if same:
+                self.assertEqual([(p.started, p.ended, p.sent) for p in procs],
+                                 [(9.6, None, 9)])
+            else:
+                self.assertEqual([(p.started, p.ended, p.sent) for p in procs],
+                                 [(5.0, 10.02, 0), (10.02, None, 9)])
+
+    def test_stale_start_of_previous_owner_does_not_confirm_current(self):
+        path = 'C:\\New\\app.exe'
+        for old_path in ('C:\\Old\\app.exe', path):
+            m = self._fresh()
+            m.sync_processes({100: ('app.exe', 1)}, now=10.02)
+            m.fill_details(proc_by_pid(m, 100).uid, {'path': path, 'started': 10.01}, now=10.02)
+            traffic(m, 100, '1.1.1.1', 443, 50000, sent=10, ts=10.025)
+            m.process_pending()
+            m.on_process_start(100, 10.0, old_path)
+            m.on_process_start(100, 10.015, path)
+            traffic(m, 100, '1.1.1.1', 443, 50000, sent=9, ts=10.03)
+            m.process_pending()
+            self.assertEqual([(p.path, p.started, p.ended, p.sent) for p in m.procs.values()],
+                             [(path, 10.01, None, 19)], old_path)
+
+    def test_latest_matching_start_wins(self):
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=10.025)
+        self.m.process_pending()
+        self.m.on_process_start(100, 10.0, 'C:\\Old\\app.exe')
+        self.m.on_process_start(100, 10.015, 'C:\\New\\app.exe')
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=9, ts=10.03)
+        self.m.process_pending()
+        (p,) = self.m.procs.values()
+        self.assertEqual((p.path, p.name, p.started, p.ended, p.sent),
+                         ('C:\\New\\app.exe', 'app.exe', 10.015, None, 19))
+        self.m.on_process_start(100, 10.005, 'C:\\Older\\app.exe')
+        self.m.process_pending()
+        self.assertEqual((len(self.m.procs), p.path, p.started), (1, 'C:\\New\\app.exe', 10.015))
+
+    def test_start_earlier_than_accepted_one_is_ignored(self):
+        self.m.sync_processes({100: ('app.exe', 1)}, now=10.0)
+        self.m.on_process_start(100, 10.04, 'C:\\app.exe')
+        self.m.process_pending()
+        self.m.on_process_start(100, 10.02, 'C:\\app.exe')
+        self.m.process_pending()
+        self.assertEqual([(p.started, p.ended) for p in self.m.procs.values()], [(10.04, None)])
+
+    def test_path_taken_from_late_start_is_corrected_by_details(self):
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=10.025)
+        self.m.process_pending()
+        self.m.on_process_start(100, 10.0, 'C:\\Old\\app.exe')
+        self.m.process_pending()
+        (p,) = self.m.procs.values()
+        self.assertEqual((p.path, p.started), ('C:\\Old\\app.exe', 10.0))
+        self.m.fill_details(p.uid, {'path': 'C:\\New\\app.exe', 'started': 10.012}, now=10.5)
+        self.assertEqual([(q.path, q.started, q.sent) for q in self.m.procs.values()],
+                         [('C:\\New\\app.exe', 10.012, 10)])
+
+    def test_record_from_snapshot_does_not_absorb_next_start(self):
+        for new_path in ('C:\\new.exe', 'C:\\old.exe'):
+            for details in (True, False):
+                m = self._fresh()
+                m.sync_processes({100: ('old.exe', 1)}, now=100.0)
+                if details:
+                    m.fill_details(proc_by_pid(m, 100).uid,
+                                   {'path': 'C:\\old.exe', 'started': 99.6}, now=100.0)
+                traffic(m, 100, '1.1.1.1', 443, 50000, sent=10, ts=100.0)
+                m.on_process_start(100, 100.02, new_path)
+                traffic(m, 100, '1.1.1.1', 443, 50000, sent=9, ts=100.03)
+                m.on_process_stop(100, 100.01)
+                m.process_pending()
+                old, new = sorted(m.procs.values(), key=lambda p: p.uid)
+                self.assertEqual((old.name, old.ended, old.sent), ('old.exe', 100.01, 10),
+                                 (new_path, details))
+                self.assertEqual((new.path, new.started, new.ended, new.sent),
+                                 (new_path, 100.02, None, 9), (new_path, details))
+                self.assertIs(proc_by_pid(m, 100), new)
+
+    def test_start_long_after_creation_time_is_another_process(self):
+        m = self.m
+        m.sync_processes({100: ('app.exe', 1)}, now=100.0)
+        m.fill_details(proc_by_pid(m, 100).uid, {'path': 'C:\\app.exe', 'started': 99.6}, now=100.0)
+        m.on_process_start(100, 100.02, 'C:\\app.exe')
+        traffic(m, 100, '1.1.1.1', 443, 50000, sent=9, ts=100.03)
+        m.on_process_stop(100, 100.01)
+        m.process_pending()
+        self.assertEqual([(p.started, p.ended, p.sent)
+                          for p in sorted(m.procs.values(), key=lambda p: p.uid)],
+                         [(99.6, 100.01, 0), (100.02, None, 9)])
+
+    def test_late_start_goes_to_instance_before_known_stop(self):
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=1.0)
+        self.m.on_process_stop(100, 3.0)
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=9, ts=4.0)
+        self.m.process_pending()
+        self.m.on_process_start(100, 0.9, 'C:\\old.exe')
+        self.m.process_pending()
+        old, new = sorted(self.m.procs.values(), key=lambda p: p.uid)
+        self.assertEqual((old.path, old.started, old.ended, old.sent), ('C:\\old.exe', 0.9, 3.0, 10))
+        self.assertEqual((new.path, new.started, new.ended, new.sent), ('', None, None, 9))
+        self.assertIs(proc_by_pid(self.m, 100), new)
+
+    def test_guessed_end_is_not_moved_before_seen_activity(self):
+        self.m.sync_processes({100: ('old.exe', 1)}, now=5.0)
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=10, ts=6.0)
+        self.m.process_pending()
+        self.m.sync_processes({1: ('other.exe', 0)}, now=10.0)
+        old = proc_by_pid(self.m, 100)
+        self.assertEqual(old.ended, 10.0)
+        self.m.on_process_start(100, 5.5, 'C:\\new.exe')
+        self.m.process_pending()
+        self.assertEqual((old.ended, proc_by_pid(self.m, 100).started), (6.0, 5.5))
+
+    def test_late_stop_refines_previous_owner_not_new_one(self):
+        self.m.on_process_start(100, 1.0, 'C:\\old.exe')
+        self.m.process_pending()
+        self.m.sync_processes({100: ('new.exe', 1)}, now=5.0)
+        self.m.on_process_stop(100, 4.9)
+        self.m.process_pending()
+        by_name = {p.name: p for p in self.m.procs.values()}
+        self.assertEqual((by_name['old.exe'].ended, by_name['new.exe'].ended), (4.9, None))
+
+    def test_stop_before_first_packet_is_not_this_process(self):
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=9, ts=4.0)
+        self.m.on_process_stop(100, 3.9)
+        traffic(self.m, 100, '1.1.1.1', 443, 50000, sent=1, ts=4.5)
+        self.m.process_pending()
+        self.assertEqual([(p.ended, p.sent) for p in self.m.procs.values()], [(None, 10)])
+
+    def test_stop_event_delivered_before_start_and_packets(self):
+        for first in ('packet', 'start'):
+            m = self._fresh()
+            m.on_process_stop(100, 5.3)
+            m.process_pending()
+            if first == 'packet':
+                traffic(m, 100, '1.1.1.1', 443, 50000, sent=10, ts=5.1)
+                m.process_pending()
+                m.on_process_start(100, 5.0, 'C:\\curl.exe')
+            else:
+                m.on_process_start(100, 5.0, 'C:\\curl.exe')
+                m.process_pending()
+                traffic(m, 100, '1.1.1.1', 443, 50000, sent=10, ts=5.1)
+            m.process_pending()
+            self.assertEqual([(p.name, p.started, p.ended, p.sent) for p in m.procs.values()],
+                             [('curl.exe', 5.0, 5.3, 10)], first)
+            traffic(m, 100, '1.1.1.1', 443, 50000, sent=9, ts=9.0)
+            m.process_pending()
+            self.assertEqual(sorted((p.ended, p.sent) for p in m.procs.values()
+                                    if p.ended is None), [(None, 9)], first)
+            self.assertEqual(len(m.procs), 2, first)
+
+    def test_early_stop_is_not_applied_to_later_process(self):
+        self.m.on_process_stop(100, 5.3)
+        self.m.on_process_start(100, 8.0, 'C:\\app.exe')
+        self.m.process_pending()
+        self.assertEqual([(p.started, p.ended) for p in self.m.procs.values()], [(8.0, None)])
+        m = self._fresh()
+        m.on_process_stop(100, 5000.0)
+        m.on_process_start(100, 8.0, 'C:\\app.exe')
+        m.process_pending()
+        self.assertEqual([(p.started, p.ended) for p in m.procs.values()], [(8.0, None)])
+
+    def test_second_stop_event_does_not_move_known_end(self):
+        self.m.on_process_start(100, 1.0, 'C:\\old.exe')
+        self.m.on_process_stop(100, 3.0)
+        self.m.process_pending()
+        self.m.on_process_stop(100, 2.0)
+        self.m.process_pending()
+        self.assertEqual(proc_by_pid(self.m, 100).ended, 3.0)
+
+    def test_group_views(self):
+        for pid in (10, 11):
+            traffic(self.m, pid, '8.8.8.8', 443, 50000 + pid, sent=100)
+        self.m.process_pending()
+        for uid, p in self.m.procs.items():
+            self.m.fill_details(uid, {'path': 'C:\\app.exe'})
+        self.m.on_process_stop(11, 1001.0)
+        self.m.process_pending()
+        (g,) = group_views(self.m.view())
+        self.assertEqual((g.count, g.running, g.sent, g.pids), (2, 1, 200, [10]))
+        self.assertEqual(self.m.distinct_endpoints(g.uids, True), 1)
+
+
+class RandomHistoriesTest(unittest.TestCase):
+    """Случайные истории одного PID с известной правдой."""
+
+    PATHS = ('C:\\A\\app.exe', 'C:\\B\\app.exe', 'C:\\A\\tool.exe', 'C:\\C\\other.exe')
+
+    def history(self, rng, gap, life):
+        truth, t = [], 10.0 + rng.random() * 3
+        count = 1 + int(rng.random() * 5)
+        for k in range(count):
+            created = t
+            start = created + rng.random() * 0.004
+            lived = life[0] + rng.random() * (life[1] - life[0])
+            running = k == count - 1 and rng.random() < 0.5
+            packets = sorted(start + 0.001 + rng.random() * (lived - 0.002)
+                             for _ in range(int(rng.random() * 7)))
+            truth.append({'created': created, 'start': start, 'packets': packets,
+                          'stop': None if running else start + lived,
+                          'path': self.PATHS[int(rng.random() * len(self.PATHS))]})
+            t = start + lived + gap + rng.random() * 3
+        return truth
+
+    @staticmethod
+    def alive(truth, moment):
+        for k, inst in enumerate(truth):
+            if inst['created'] <= moment and (inst['stop'] is None or moment < inst['stop']):
+                return k
+        return None
+
+    def play(self, seed, gap, delay, life=(0.2, 6.0), details=True, lose_start=0.0, lose_stop=0.0):
+        rng = random.Random(seed)
+        truth = self.history(rng, gap, life)
+        events = []
+        for k, inst in enumerate(truth):
+            if rng.random() >= lose_start:
+                events.append((inst['start'] + rng.random() * delay, 'start', inst['start'],
+                               (inst['path'], inst['created'])))
+            if inst['stop'] is not None and rng.random() >= lose_stop:
+                events.append((inst['stop'] + rng.random() * delay, 'stop', inst['stop'], None))
+            for ts in inst['packets']:
+                events.append((ts + rng.random() * delay, 'packet', ts, 1000 ** k))
+        events.sort(key=lambda e: e[0])
+        end = max([e[0] for e in events] + [truth[-1]['stop'] or truth[-1]['start']]) + 5.0
+        m = Model()
+        m.resolve_names = False
+        tick, next_snapshot, pos = 9.0, 9.0 + rng.random() * 2, 0
+        while tick <= end:
+            while pos < len(events) and events[pos][0] <= tick:
+                _when, kind, ts, extra = events[pos]
+                pos += 1
+                if kind == 'start':
+                    m.on_process_start(100, ts, extra[0], extra[1])
+                elif kind == 'stop':
+                    m.on_process_stop(100, ts)
+                else:
+                    m.on_traffic(100, 'TCP', True, extra, '1.1.1.1', 443, '10.0.0.1', 50000, ts)
+            m.process_pending()
+            if tick >= next_snapshot:
+                next_snapshot = tick + 2.0
+                capture = tick + rng.random() * 0.03
+                seen = self.alive(truth, capture)
+                snapshot = {1: ('other.exe', 0)}
+                if seen is not None:
+                    snapshot[100] = (truth[seen]['path'].rsplit('\\', 1)[1], 1)
+                m.sync_processes(snapshot, capture + rng.random() * 0.005)
+                for uid, pid in (m.pending_details() if details else ()):
+                    now = capture + 0.006 + rng.random() * 0.002
+                    k = self.alive(truth, now) if pid == 100 else None
+                    m.fill_details(uid, None if k is None else {'path': truth[k]['path'],
+                                                                'started': truth[k]['created']}, now)
+            tick = round(tick + 0.5, 3)
+        return truth, m
+
+    def problems(self, truth, m):
+        found, owners = [], {}
+        for p in m.procs.values():
+            if p.pid != 100:
+                continue
+            rest, k, parts = p.sent, 0, []
+            while rest:
+                rest, count = divmod(rest, 1000)
+                if count:
+                    parts.append(k)
+                    owners.setdefault(k, []).append((p.uid, count))
+                k += 1
+            if len(parts) > 1:
+                found.append('в записи %d смешаны пакеты процессов %s' % (p.uid, parts))
+            for k in parts:
+                if p.path and p.path != truth[k]['path']:
+                    found.append('пакеты процесса %d в записи программы %s' % (k, p.path))
+        for k, inst in enumerate(truth):
+            if inst['packets'] and [count for _uid, count in owners.get(k, ())] != [len(inst['packets'])]:
+                found.append('пакеты процесса %d разошлись: %s' % (k, owners.get(k)))
+        current = m.by_pid.get(100)
+        if truth[-1]['stop'] is None and (current is None or current.ended is not None):
+            found.append('последний процесс работает, а запись завершена')
+        if truth[-1]['stop'] is not None and current is not None and current.ended is None:
+            found.append('все процессы завершились, а запись считается работающей')
+        return found
+
+    def test_every_packet_goes_to_its_own_process(self):
+        regimes = (
+            ('промежуток от 2 с, задержка событий до 1.5 с', dict(gap=2.0, delay=1.5)),
+            ('то же без подробностей от Windows', dict(gap=2.0, delay=1.5, details=False)),
+            ('теряется 30% событий о запуске', dict(gap=2.0, delay=1.5, lose_start=0.3)),
+            ('теряется 30% событий о завершении', dict(gap=2.0, delay=1.5, lose_stop=0.3)),
+            ('процессы живут 0.02–0.5 с', dict(gap=2.0, delay=1.5, life=(0.02, 0.5))),
+            ('промежуток от 0.3 с, задержка до 0.25 с', dict(gap=0.3, delay=0.25)),
+            ('то же, процессы живут 0.02–0.5 с', dict(gap=0.3, delay=0.25, life=(0.02, 0.5))),
+        )
+        for label, options in regimes:
+            for seed in range(150):
+                truth, m = self.play(seed, **options)
+                self.assertEqual(self.problems(truth, m), [], '%s, история %d' % (label, seed))
+
+
+class HistoryTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, 'h.sqlite3')
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def _save(self, model):
+        st = Storage(self.path)
+        st.save(*model.collect_dirty())
+        st.close()
+
+    def _load(self):
+        st = Storage(self.path)
+        m = Model()
+        m.resolve_names = False
+        m.load_history(st.load())
+        st.close()
+        return m
+
+    def test_roundtrip_and_reattach(self):
+        m = Model()
+        m.resolve_names = False
+        m.sync_processes({50: ('app.exe', 1), 60: ('gone.exe', 1)}, now=100.0)
+        for uid, p in list(m.procs.items()):
+            m.fill_details(uid, {'path': 'C:\\%s' % p.name, 'started': 40.0 + p.pid}, now=100.0)
+        m.on_dns(50, 'example.com', '93.184.215.14', 0)
+        traffic(m, 50, '93.184.215.14', 443, 50000, sent=10, recv=20, ts=101)
+        traffic(m, 60, '1.1.1.1', 443, 50001, sent=1, ts=102)
+        m.process_pending()
+        self._save(m)
+
+        m2 = self._load()
+        self.assertEqual(len(m2.procs), 2)
+        ep = m2.procs[1].endpoints[('TCP', '93.184.215.14', 443, False)]
+        self.assertEqual((ep.host, ep.sent, ep.recv), ('example.com', 10, 20))
+        m2.sync_processes({50: ('app.exe', 1)}, now=200.0)
+        for uid, pid in m2.pending_details():
+            m2.fill_details(uid, {'path': 'C:\\app.exe', 'started': 90.0}, now=200.0)
+        traffic(m2, 50, '93.184.215.14', 443, 50000, sent=5, ts=201)
+        m2.process_pending()
+        self.assertEqual(len(m2.procs), 2)
+        app = m2.by_pid[50]
+        self.assertEqual((app.uid, app.ended, app.sent), (1, None, 15))
+        gone = m2.procs[2]
+        self.assertEqual(gone.ended, 102)
+        self._save(m2)
+        m3 = self._load()
+        self.assertEqual(m3.procs[1].sent, 15)
+        self.assertEqual(m3.procs[2].ended, 102)
+
+    def test_system_and_etw_started_records_continue_on_restart(self):
+        m = Model()
+        m.resolve_names = False
+        # System (PID 4) с boot_time 1000.0 и обычный процесс, запущенный по ETW (100.01)
+        m.sync_processes({4: ('System', 0)}, now=1010.0)
+        m.fill_details(m.by_pid[4].uid,
+                       {'path': r'C:\Windows\System32\ntoskrnl.exe', 'started': 1000.000},
+                       now=1010.0)
+        m.on_process_start(50, 100.01, r'C:\App\app.exe')
+        traffic(m, 4, '192.168.1.10', 445, 50000, sent=500, ts=1011.0)
+        traffic(m, 50, '1.1.1.1', 443, 50001, sent=100, ts=1011.0)
+        m.process_pending()
+        self._save(m)
+
+        m2 = self._load()
+        m2.sync_processes({4: ('System', 0), 50: ('app.exe', 1)}, now=1100.0)
+        for uid, pid in m2.pending_details():
+            if pid == 4:
+                m2.fill_details(uid, {
+                    'path': r'C:\Windows\System32\ntoskrnl.exe',
+                    'started': 1000.0156,  # шаг таймера GetTickCount64 (15.6 мс)
+                }, now=1100.0)
+            else:
+                m2.fill_details(uid, {
+                    'path': r'C:\App\app.exe',
+                    'started': 100.00,     # CreateTime из GetProcessTimes (на 10 мс раньше ETW)
+                }, now=1100.0)
+        self.assertEqual(len(m2.procs), 2)
+        self.assertEqual(m2.by_pid[4].sent, 500)
+        self.assertEqual(m2.by_pid[50].sent, 100)
+
+    def test_reattached_history_restores_accept_ports(self):
+        m = Model()
+        m.resolve_names = False
+        m.sync_processes({201: ('server.exe', 1)}, now=10.0)
+        m.fill_details(1, {'path': r'C:\server.exe', 'started': 5.0}, now=10.0)
+        m.on_accept(201, port(9000), 10.0)
+        traffic(m, 201, '10.0.0.8', 60000, 9000, sent=100, ts=11.0)
+        m.process_pending()
+        self._save(m)
+
+        m2 = self._load()
+        m2.sync_processes({201: ('server.exe', 1)}, now=20.0)
+        m2.sync_tcp([], now=20.0)
+        for uid, _pid in m2.pending_details():
+            m2.fill_details(uid, {'path': r'C:\server.exe', 'started': 5.0}, now=20.0)
+        traffic(m2, 201, '10.0.0.8', 60000, 9000, sent=50, ts=21.0)
+        m2.process_pending()
+        self.assertEqual(list(m2.by_pid[201].endpoints.keys()), [('TCP', '10.0.0.8', 9000, True)])
+
+    def test_new_process_with_same_pid_is_not_reattached(self):
+        m = Model()
+        m.sync_processes({50: ('app.exe', 1)}, now=100.0)
+        m.fill_details(1, {'path': 'C:\\app.exe', 'started': 90.0})
+        traffic(m, 50, '1.1.1.1', 443, 50000, sent=1, ts=101)
+        m.process_pending()
+        self._save(m)
+        m2 = self._load()
+        m2.sync_processes({50: ('app.exe', 1)}, now=200.0)
+        (uid, _pid), = m2.pending_details()
+        m2.fill_details(uid, {'path': 'C:\\app.exe', 'started': 150.0})
+        self.assertEqual(len(m2.procs), 2)
+        self.assertEqual(m2.procs[1].ended, 101)
+
+    def test_history_is_not_continued_by_another_program(self):
+        cases = (('C:\\Other\\app.exe', 100.4), ('C:\\Old\\app.exe', 100.4),
+                 ('C:\\Other\\app.exe', 100.0))
+        for n, (path, started) in enumerate(cases):
+            self.path = os.path.join(self.dir.name, 'case%d.sqlite3' % n)
+            before = Model()
+            before.resolve_names = False
+            before.sync_processes({100: ('app.exe', 1)}, now=100.1)
+            before.fill_details(before.by_pid[100].uid,
+                                {'path': 'C:\\Old\\app.exe', 'started': 100.0}, now=100.1)
+            traffic(before, 100, '1.1.1.1', 443, 50000, sent=10, ts=100.15)
+            before.process_pending()
+            self._save(before)
+            after = self._load()
+            after.sync_processes({100: ('app.exe', 1)}, now=101.0)
+            after.fill_details(after.by_pid[100].uid, {'path': path, 'started': started}, now=101.0)
+            traffic(after, 100, '1.1.1.1', 443, 50000, sent=20, ts=101.01)
+            after.process_pending()
+            self._save(after)
+            st = Storage(self.path)
+            saved = sorted((r['path'], r['started'], r['sent']) for r in st.load())
+            st.close()
+            self.assertEqual(saved, sorted([('C:\\Old\\app.exe', 100.0, 10), (path, started, 20)]),
+                             (path, started))
+
+    def test_failed_save_keeps_deletions(self):
+        m = Model()
+        m.resolve_names = False
+        m.sync_processes({50: ('app.exe', 1)}, now=100.0)
+        m.fill_details(1, {'path': 'C:\\app.exe', 'started': 90.0}, now=100.0)
+        traffic(m, 50, '1.1.1.1', 443, 50000, sent=10, ts=101.0)
+        m.process_pending()
+        self._save(m)
+        m2 = self._load()
+        m2.sync_processes({50: ('app.exe', 1)}, now=200.0)
+        traffic(m2, 50, '1.1.1.1', 443, 50000, sent=10, ts=201.0)
+        m2.process_pending()
+        self._save(m2)
+        (uid, _pid), = m2.pending_details()
+        m2.fill_details(uid, {'path': 'C:\\app.exe', 'started': 90.0}, now=202.0)
+
+        class Sysinfo:
+            def nt_path_to_dos(self, path):
+                return path
+
+        storage = Storage(self.path)
+        self.addCleanup(storage.close)
+        monitor = Monitor(Sysinfo(), storage, rdns=False)
+        monitor.model = m2
+        real_save, calls = storage.save, []
+
+        def flaky_save(*args):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError('диск занят')
+            return real_save(*args)
+        storage.save = flaky_save
+        with self.assertRaises(OSError):
+            monitor._flush()
+        monitor._flush()
+        db = {r['id']: r['sent'] for r in storage.load()}
+        self.assertEqual(db, {1: 20})
+        self.assertEqual({p.uid: p.sent for p in m2.procs.values()}, db)
+
+    def test_tcp_activity_time_is_saved(self):
+        m = Model()
+        m.resolve_names = False
+        m.sync_processes({7: ('a.exe', 1)}, now=100.0)
+        m.sync_tcp([(7, 5, LOCAL, 50000, '1.2.3.4', 443)], 100.0)
+        self._save(m)
+        m.sync_tcp([(7, 5, LOCAL, 50000, '1.2.3.4', 443)], 200.0)
+        self._save(m)
+        self.assertEqual(self._load().procs[1].last_seen, 200.0)
+
+    def test_snapshot_time_is_taken_after_reading(self):
+        clock = [1000.0]
+
+        class Sysinfo:
+            def nt_path_to_dos(self, path):
+                return path
+
+            def processes(self):
+                clock[0] += 3.0
+                return {7: ('a.exe', 1)}
+
+            def tcp_connections(self):
+                return []
+
+        monitor = Monitor(Sysinfo(), None, rdns=False)
+        with mock.patch('monitor.time') as fake_time:
+            fake_time.time.side_effect = lambda: clock[0]
+            monitor._snapshot()
+        self.assertEqual(monitor.model.by_pid[7].first_seen, 1003.0)
+
+    def test_storage_load_since_and_purge(self):
+        st = Storage(self.path)
+        st.save([
+            (1, 5, 'old', '', '', '', None, 10.0, 10.0, 10.0, 1, 1, 0, 0),
+            (2, 6, 'new', '', '', '', None, 1000.0, 1000.0, 1000.0, 2, 2, 0, 0),
+        ], [
+            (1, 'TCP', '1.1.1.1', 443, 0, '', 1, 1, 1, 1, 10.0, 10.0),
+            (2, 'TCP', '8.8.8.8', 443, 0, '', 2, 2, 1, 1, 1000.0, 1000.0),
+        ])
+        recent = st.load(since=500.0)
+        self.assertEqual(len(recent), 1)
+        self.assertEqual(recent[0]['name'], 'new')
+        self.assertEqual(len(recent[0]['endpoints']), 1)
+        self.assertEqual(st.load(since=5000.0), [])
+        self.assertEqual(st.purge(1), 2)
+        self.assertEqual(st.load(), [])
+        st.close()
+        st.close()  # повторное закрытие безопасно
+
+
+class UtilTest(unittest.TestCase):
+    def test_version(self):
+        import main
+        from version import APP_NAME, __version__
+        out = io.StringIO()
+        with self.assertRaises(SystemExit), contextlib.redirect_stdout(out):
+            main.parse_args(['--version'])
+        self.assertEqual(out.getvalue().strip(), '%s %s' % (APP_NAME, __version__))
+        self.assertEqual(__version__, '2.0.N')
+
+    def test_network_image_paths(self):
+        from winapi import nt_path_to_dos
+        self.assertEqual(nt_path_to_dos('\\Device\\Mup\\srv\\share\\a.exe'), '\\\\srv\\share\\a.exe')
+        self.assertEqual(nt_path_to_dos('\\Device\\Mup\\;LanmanRedirector\\;Z:00000000000a1b2c'
+                                        '\\srv\\share\\a.exe'), '\\\\srv\\share\\a.exe')
+        self.assertEqual(nt_path_to_dos('\\Device\\Mup\\srv'), '\\Device\\Mup\\srv')
+        self.assertEqual(nt_path_to_dos('\\??\\C:\\Windows\\app.exe'), 'C:\\Windows\\app.exe')
+        self.assertEqual(nt_path_to_dos('\\??\\UNC\\srv\\share\\app.exe'), '\\\\srv\\share\\app.exe')
+
+    def test_fmt_bytes(self):
+        self.assertEqual(fmt_bytes(0), '0 Б')
+        self.assertEqual(fmt_bytes(1536), '1,5 КБ')
+        self.assertEqual(fmt_bytes(5 * 1024 ** 3), '5,0 ГБ')
+
+    def test_rate_tracker(self):
+        r = RateTracker(window=3)
+        self.assertEqual(r.update('a', 0, 0, 0), (0.0, 0.0))
+        r.update('a', 1, 100, 0)
+        r.update('a', 2, 200, 0)
+        up, _ = r.update('a', 3, 300, 30)
+        self.assertAlmostEqual(up, 100.0)
+        up, _ = r.update('a', 10, 300, 30)
+        self.assertEqual(up, 0.0)
+        r.update('a', 11, 0, 0)
+        self.assertEqual(r.update('a', 12, 50, 0), (50.0, 0.0))
+
+    def test_ip_helpers(self):
+        self.assertEqual(parse_dns_results('type:  5 a.b;::ffff:1.2.3.4;2001:DB8::1;junk;'),
+                         ['1.2.3.4', '2001:db8::1'])
+        self.assertEqual(ip_category('127.0.0.1'), 'loopback')
+        self.assertEqual(ip_category('192.168.0.1'), 'lan')
+        self.assertEqual(ip_category('224.0.0.251'), 'multicast')
+        self.assertEqual(ip_category('8.8.8.8'), 'public')
+        ordered = sorted(['2001:db8::10', '2001:db8::2', '10.0.0.2', '10.0.0.10'], key=ip_sort_key)
+        self.assertEqual(ordered, ['10.0.0.2', '10.0.0.10', '2001:db8::2', '2001:db8::10'])
+
+    def test_tcp_table_parsing(self):
+        row4 = (b'\x05\x00\x00\x00' + v4('10.0.0.2') + port(50000) + b'\x00\x00'
+                + v4('1.2.3.4') + port(443) + b'\x00\x00' + (1234).to_bytes(4, 'little'))
+        raw = (1).to_bytes(4, 'little') + row4
+        self.assertEqual(parse_tcp_table_v4(raw), [(1234, 5, '10.0.0.2', 50000, '1.2.3.4', 443)])
+        row6 = (socket.inet_pton(socket.AF_INET6, 'fe80::1') + b'\x00' * 4 + port(50001) + b'\x00\x00'
+                + socket.inet_pton(socket.AF_INET6, '::ffff:8.8.8.8') + b'\x00' * 4
+                + port(853) + b'\x00\x00' + (5).to_bytes(4, 'little') + (99).to_bytes(4, 'little'))
+        raw = (1).to_bytes(4, 'little') + row6
+        self.assertEqual(parse_tcp_table_v6(raw), [(99, 5, 'fe80::1', 50001, '8.8.8.8', 853)])
+
+
+if __name__ == '__main__':
+    unittest.main()
